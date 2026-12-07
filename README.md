@@ -133,7 +133,7 @@ python3 -m agents.main
 阅读这个项目，告诉我 agent loop 是怎么跑起来的
 ```
 
-结束对话时，在 BearCode 的输入提示处输入 `exit` 并按回车，即可退出命令行会话。
+在 `BearCode ❯` 提示符处输入 `exit` 并按回车，即可结束当前命令行会话。
 
 ### 4. 执行一次性任务
 
