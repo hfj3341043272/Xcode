@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -8,7 +9,7 @@ from typing import Annotated, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from agents.storage import atomic_write_text
+from agents.storage import atomic_write_bytes
 
 from .fix import TestPlan, check_tests, correct_baseline, fix
 from .review import changed_line_ranges, review
@@ -61,14 +62,23 @@ class Manifest(ManifestRow):
     fixes: list[FixCase] = Field(default_factory=list)
 
 
-def _load_manifest(path: Path) -> Manifest:
+REVIEW_GROUPS = ("no_skill", "baseline", "evolved")
+
+
+def _load_manifest(path: Path, case_ids: tuple[str, ...] = ()) -> Manifest:
     manifest = Manifest.model_validate_json(path.read_text(encoding="utf-8"))
-    case_ids = [case.id for case in [*manifest.reviews, *manifest.fixes]]
-    if not case_ids or len(case_ids) != len(set(case_ids)):
+    available = [case.id for case in [*manifest.reviews, *manifest.fixes]]
+    if not available or len(available) != len(set(available)):
         raise ValueError("The evaluation manifest needs at least one case and unique case IDs.")
     for case in manifest.reviews:
         if any(gold.start_line > gold.end_line for gold in case.expected):
             raise ValueError(f"Invalid expected line range in {case.id}.")
+    if case_ids:
+        selected = set(case_ids)
+        if unknown := selected.difference(available):
+            raise ValueError(f"Unknown evaluation case IDs {', '.join(sorted(unknown))}.")
+        manifest.reviews = [case for case in manifest.reviews if case.id in selected]
+        manifest.fixes = [case for case in manifest.fixes if case.id in selected]
     return manifest
 
 
@@ -80,11 +90,22 @@ def _fix_inputs(case: FixCase, root: Path) -> tuple[TestPlan, TestPlan, bytes, b
     return training, grading, visible, hidden
 
 
+def _runtime_signature() -> str:
+    root = Path(__file__).resolve().parents[1]
+    digest = hashlib.sha256()
+    for package in ("agents", "repo_agent"):
+        for path in sorted((root / package).glob("*.py")):
+            digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
+            digest.update(path.read_text(encoding="utf-8").encode("utf-8") + b"\0")
+    digest.update((root / "requirements.txt").read_text(encoding="utf-8").encode("utf-8"))
+    return digest.hexdigest()
+
+
 async def validate_manifest(
     manifest_path: Path, *, output: Path, runner: PytestRunner | None,
-    progress: Callable[[dict], None] | None = None,
+    progress: Callable[[dict], None] | None = None, case_ids: tuple[str, ...] = (),
 ) -> tuple[Path, dict]:
-    manifest = _load_manifest(manifest_path)
+    manifest = _load_manifest(manifest_path, case_ids)
     if manifest.fixes and runner is None:
         raise ValueError("Fix validation requires --image or --local-tests.")
     root = manifest_path.resolve().parent
@@ -244,19 +265,24 @@ def summarize(rows: list[dict]) -> dict:
 async def evaluate(
     manifest_path: Path, *, model: Model, output: Path, runner: PytestRunner | None,
     baseline_skill: Path, evolved_skill: Path | None, progress: Callable[[dict], None] | None = None,
-    checkpoint: Path | None = None,
+    checkpoint: Path | None = None, case_ids: tuple[str, ...] = (), review_groups: tuple[str, ...] | None = None,
 ) -> tuple[Path, dict]:
-    manifest = _load_manifest(manifest_path)
+    manifest = _load_manifest(manifest_path, case_ids)
     if manifest.fixes and runner is None:
         raise ValueError("Fix evaluation requires --image or --local-tests.")
-    if manifest.kind == "formal" and manifest.reviews and evolved_skill is None:
-        raise ValueError("The formal evaluation uses all three Review groups. Supply --evolved-skill.")
-    skill_inputs = [("no_skill", None), ("baseline", baseline_skill)]
-    if evolved_skill is not None:
-        skill_inputs.append(("evolved", evolved_skill))
     fixed_skills = []
     if manifest.reviews:
-        for group, skill in skill_inputs:
+        if review_groups is None:
+            review_groups = REVIEW_GROUPS if manifest.kind == "formal" or evolved_skill is not None else REVIEW_GROUPS[:2]
+        if not review_groups or set(review_groups).difference(REVIEW_GROUPS):
+            raise ValueError("Select Review groups from no_skill, baseline, and evolved.")
+        if "evolved" in review_groups and evolved_skill is None:
+            raise ValueError("The evolved Review group requires --evolved-skill.")
+        skill_inputs = {"no_skill": None, "baseline": baseline_skill, "evolved": evolved_skill}
+        for group in REVIEW_GROUPS:
+            if group not in review_groups:
+                continue
+            skill = skill_inputs[group]
             text = skill.read_text(encoding="utf-8") if skill is not None else None
             if text is not None and len(text) > 24_000:
                 raise ValueError(f"Review checklist {group} exceeds 24,000 characters.")
@@ -272,14 +298,39 @@ async def evaluate(
         training, grading, visible_patch, test_patch = _fix_inputs(case, manifest_root)
         prepared_fixes.append((case, repo, repo.commit(case.commit), training, grading, visible_patch, test_patch))
 
-    settings = {"dataset": manifest.name, "kind": manifest.kind, "environment": runner.describe() if runner else None,
-                "planned_runs": len(prepared_reviews) * len(fixed_skills) + len(prepared_fixes), **model.describe()}
+    frozen_files = {f"{group}-skill.md": text.encode("utf-8") for group, text in fixed_skills if text is not None}
+    fixed_fixes = []
+    for index, (case, repo, commit, _, _, visible, grading) in enumerate(prepared_fixes, start=1):
+        visible_name = f"fix-{index:02}-visible.patch" if visible else None
+        grading_name = f"fix-{index:02}-grading.patch" if grading and grading != visible else None
+        if visible_name:
+            frozen_files[visible_name] = visible
+        if grading_name:
+            frozen_files[grading_name] = grading
+        fixed_fixes.append({**case.model_dump(mode="json"), "repo": str(repo.path), "commit": commit,
+                            "visible_test_patch": visible_name, "test_patch": grading_name})
+    frozen_manifest = {
+        "name": manifest.name, "kind": manifest.kind,
+        "reviews": [
+            {**case.model_dump(mode="json"), "repo": str(repo.path), "base": base, "head": head}
+            for case, repo, base, head in prepared_reviews
+        ],
+        "fixes": fixed_fixes,
+    }
+    frozen_files["manifest.json"] = (json.dumps(frozen_manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    settings = {
+        "dataset": manifest.name, "kind": manifest.kind, "environment": runner.describe() if runner else None,
+        "planned_runs": len(prepared_reviews) * len(fixed_skills) + len(prepared_fixes),
+        "review_groups": [group for group, _ in fixed_skills],
+        "inputs_sha256": {name: hashlib.sha256(content).hexdigest() for name, content in frozen_files.items()},
+        "runtime_sha256": _runtime_signature(), **model.describe(),
+    }
     attempt = {}
     rows: list[dict] = []
     if checkpoint is not None:
         previous = _read_checkpoint(checkpoint)
         if any(previous.get(key) != value for key, value in settings.items()):
-            raise ValueError("The checkpoint uses different evaluation settings.")
+            raise ValueError("Checkpoint settings, source, or frozen inputs differ. Start a fresh evaluation.")
         rows.extend(row for row in previous["cases"]
                     if row["status"] != "provider_error" and not provider_error(row.get("reason")))
         attempt = {"resumed_from": previous["run_id"], "reused_runs": len(rows)}
@@ -287,30 +338,9 @@ async def evaluate(
     run = Run(output, "eval", **settings, **attempt)
     if checkpoint is not None:
         _copy_checkpoint_evidence(checkpoint, run.path, rows)
-    groups = []
-    for group, text in fixed_skills:
-        path = None if text is None else run.path / f"{group}-skill.md"
-        if path is not None:
-            atomic_write_text(path, text)
-        groups.append((group, path))
-    fixed_fixes = []
-    for index, (case, repo, commit, _, _, visible, grading) in enumerate(prepared_fixes, start=1):
-        visible_name = f"fix-{index:02}-visible.patch" if visible else None
-        grading_name = f"fix-{index:02}-grading.patch" if grading and grading != visible else None
-        if visible_name:
-            (run.path / visible_name).write_bytes(visible)
-        if grading_name:
-            (run.path / grading_name).write_bytes(grading)
-        fixed_fixes.append({**case.model_dump(mode="json"), "repo": str(repo.path), "commit": commit,
-                            "visible_test_patch": visible_name, "test_patch": grading_name})
-    run.write("manifest.json", {
-        "name": manifest.name, "kind": manifest.kind,
-        "reviews": [
-            {**case.model_dump(mode="json"), "repo": str(repo.path), "base": base, "head": head}
-            for case, repo, base, head in prepared_reviews
-        ],
-        "fixes": fixed_fixes,
-    })
+    for name, content in frozen_files.items():
+        atomic_write_bytes(run.path / name, content)
+    groups = [(group, run.path / f"{group}-skill.md" if text is not None else None) for group, text in fixed_skills]
     def save() -> dict:
         report = {**run.details, "summary": summarize(rows), "cases": rows}
         run.write("evaluation.json", report)
@@ -400,18 +430,22 @@ async def resume_evaluation(
     checkpoint: Path, *, output: Path, progress: Callable[[dict], None] | None = None,
 ) -> tuple[Path, dict]:
     previous = _read_checkpoint(checkpoint)
+    if previous.get("runtime_version") != Model.RUNTIME_VERSION:
+        raise ValueError("This checkpoint belongs to a different runtime version. Start a fresh evaluation with its frozen inputs.")
     environment = previous["environment"]
     runner = None
     if environment:
         runner = PytestRunner(local=environment["executor"] == "local", image=environment.get("image_id"),
                               timeout=environment["timeout_seconds"])
     model = Model.configured(name=previous["model"], protocol=previous["protocol"],
-                             max_turns=previous["max_tool_batches"], timeout=previous["timeout_seconds"])
+                             max_turns=previous["max_tool_batches"], timeout=previous["timeout_seconds"],
+                             max_tokens=previous["max_tokens"], max_cost=previous["max_cost"],
+                             fold_memory_mode=previous["fold_memory_mode"], thinking=previous["thinking"])
     evolved_skill = checkpoint / "evolved-skill.md"
     return await evaluate(checkpoint / "manifest.json", model=model, output=output, runner=runner,
                           baseline_skill=checkpoint / "baseline-skill.md",
                           evolved_skill=evolved_skill if evolved_skill.is_file() else None,
-                          progress=progress, checkpoint=checkpoint)
+                          progress=progress, checkpoint=checkpoint, review_groups=tuple(previous["review_groups"]))
 
 
 async def _grade_fix(run: Run, row: dict, repo: Repository, commit: str, grading: TestPlan, runner: PytestRunner,

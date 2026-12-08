@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import redirect_stdout
 import hashlib
 import json
 import math
@@ -17,13 +16,15 @@ import time
 import unicodedata
 from typing import Any
 
-from .agent import Agent, AUTO_COMPACT_THRESHOLD, _load_token_rates
-from .main import _load_env_file, _resolve_api_config
+from .agent import Agent, Budget
+from .config import clean_env, load_env_file, load_token_rates, resolve_api_config
+from .context import AUTO_COMPACT_THRESHOLD
+from .model_adapter import make_adapter
+from .permissions import WorkspacePermissions
 from .storage import atomic_write_text
-from .tools import tool_definitions
+from .tools import READ_ONLY_TOOLS, file_registry
 
 
-READ_ONLY_TOOLS = {"read_file", "list_files", "grep_search", "compact_context"}
 FINAL_ANSWER = re.compile(r"(?im)^\s*FINAL_ANSWER\s*[:：]\s*(.*?)\s*$")
 
 
@@ -174,32 +175,23 @@ async def _run_case(
         attachments_dir.mkdir()
         shutil.copyfile(attachment, attachments_dir / attachment.name)
     fold_events: list[dict[str, Any]] = []
+    console: list[str] = []
+    protocol = "openai" if use_openai else "anthropic"
     agent = Agent(
-        model=model,
-        api_base=api_base if use_openai else None,
-        anthropic_base_url=api_base if not use_openai else None,
-        api_key=api_key,
-        api_protocol="openai" if use_openai else "anthropic",
-        permission_mode="dontAsk",
-        workspace=workspace,
-        persist_sessions=False,
-        run_artifacts_dir=workspace,
-        custom_system_prompt=(
+        adapter=make_adapter(protocol, model, api_key, api_base),
+        permissions=WorkspacePermissions(workspace, archives=run_dir / "tool-results"),
+        system=(
             "Solve the user's task using the conversation and any provided case attachment. "
             "File tools can read the case workspace. Follow the requested final answer format."
         ),
-        custom_tools=[tool for tool in tool_definitions if tool["name"] in READ_ONLY_TOOLS],
-        max_turns=max_turns,
-        max_cost_usd=max_cost,
+        registry=file_registry(),
+        budget=Budget(max_turns, max_cost=max_cost, rates=load_token_rates()),
         enable_folding=condition == "fold_on",
         max_fold_limit=max_fold_limit,
         fold_memory_mode=fold_memory_mode,
         auto_compact_threshold=fold_threshold,
-        enable_memory_prefetch=False,
-        enable_mcp=False,
-        enable_skill_context=False,
-        enable_online_evolution=False,
         fold_observer=fold_events.append,
+        on_text=console.append,
     )
     output = ""
     status = "completed"
@@ -213,53 +205,48 @@ async def _run_case(
                 prompt += "\n\nEnd your final answer with one line: FINAL_ANSWER: <your answer>."
             result = await agent.run_once(prompt)
             output = str(result.get("text") or "")
-            if agent._aborted:
+            if result["stop_reason"] == "interrupted":
                 raise RuntimeError("agent run was aborted")
-            if condition == "fold_on" and fold_after_turn == index + 1 and agent._fold_count == 0:
-                if not await agent._compact_conversation(trigger="eval_scheduled"):
+            if result["stop_reason"] == "budget_exceeded":
+                raise EvaluationBudgetExceeded("agent budget reached")
+            if condition == "fold_on" and fold_after_turn == index + 1 and agent.context.fold_count == 0:
+                if not await agent.compact(trigger="eval_scheduled"):
                     raise RuntimeError("scheduled fold could not run: insufficient conversation history")
-            cost = agent._get_current_cost_usd()
+            cost = agent.budget.cost
             if index < len(case["prompts"]) - 1 and max_cost is not None and cost is not None and cost >= max_cost:
                 raise EvaluationBudgetExceeded("approximate cost cap reached before final turn")
 
-    with (run_dir / "console.log").open("w", encoding="utf-8") as log, redirect_stdout(log):
-        try:
-            await asyncio.wait_for(run_turns(), timeout=timeout)
-            if time.monotonic() - started >= timeout:
-                status, error = "timeout", f"exceeded {timeout} seconds"
-        except asyncio.TimeoutError:
-            status, error = "timeout", f"exceeded {timeout} seconds"
-            agent.abort()
-        except EvaluationBudgetExceeded as exc:
-            status, error = "budget_exceeded", str(exc)
-        except Exception as exc:
-            if agent._aborted and time.monotonic() - started >= timeout:
-                status, error = "timeout", f"exceeded {timeout} seconds"
-            else:
-                status, error = "error", f"{type(exc).__name__}: {exc}"
-        finally:
-            await agent.drain_background_skill_tasks()
-            await agent.aclose()
+    try:
+        await asyncio.wait_for(run_turns(), timeout=timeout)
+    except asyncio.TimeoutError:
+        status, error = "timeout", f"exceeded {timeout} seconds"
+    except EvaluationBudgetExceeded as exc:
+        status, error = "budget_exceeded", str(exc)
+    except Exception as exc:
+        status, error = "error", type(exc).__name__
+    finally:
+        await agent.aclose()
+    atomic_write_text(run_dir / "console.log", "".join(console))
 
     if status == "completed" and not output.strip():
         status = "empty"
     prediction = extract_answer(output) if status == "completed" else ""
     trace = {
-        "messages": agent._openai_messages if use_openai else agent._anthropic_messages,
-        "folded_session_memories": agent._folded_session_memories,
+        "messages": agent.context.messages,
+        "folded_session_memories": [event["memory"] for event in fold_events],
         "fold_events_with_pre_fold_transcript": fold_events,
     }
     _write_json(run_dir / "trace.json", trace)
-    estimated_cost = agent._get_current_cost_usd()
+    estimated_cost = agent.budget.cost
     row = {
         "task_id": case["task_id"], "condition": condition, "session_id": agent.session_id,
         "status": status, "error": error, "output": output, "prediction": prediction,
         "answers": case["answers"],
         "correct": status == "completed" and score_answer(prediction, case["answers"], mode=score_mode),
-        "score_mode": score_mode, "fold_count": agent._fold_count,
+        "score_mode": score_mode, "fold_count": agent.context.fold_count,
         "max_fold_limit": max_fold_limit, "fold_memory_mode": fold_memory_mode,
-        "main_input_tokens": agent.total_input_tokens, "main_output_tokens": agent.total_output_tokens,
-        "side_input_tokens": agent.side_input_tokens, "side_output_tokens": agent.side_output_tokens,
+        "main_input_tokens": agent.budget.input_tokens, "main_output_tokens": agent.budget.output_tokens,
+        "side_input_tokens": agent.budget.side_input, "side_output_tokens": agent.budget.side_output,
         "estimated_cost_usd": round(estimated_cost, 6) if estimated_cost is not None else None,
         "tool_turns": agent.current_turns, "elapsed_seconds": round(time.monotonic() - started, 3),
         "trace_file": str(run_dir / "trace.json"), "console_file": str(run_dir / "console.log"),
@@ -317,14 +304,14 @@ async def main_async(args: argparse.Namespace) -> None:
     if args.validate_only:
         print(f"Validated {len(cases)} cases; no model calls made.")
         return
-    _load_env_file()
-    model = args.model or os.environ.get("MODEL") or os.environ.get("MINI_CLAUDE_MODEL")
+    load_env_file()
+    model = clean_env(args.model) or clean_env(os.environ.get("MODEL")) or clean_env(os.environ.get("MINI_CLAUDE_MODEL"))
     if not model:
         raise ValueError("Model name is required. Set MODEL or use --model.")
-    api_base, api_key, use_openai = _resolve_api_config(args.api_base, args.api_protocol)
+    api_base, api_key, use_openai = resolve_api_config(args.api_base, args.api_protocol)
     if not api_key:
         raise ValueError("API key missing; configure .env as described in README.md")
-    if args.max_cost is not None and _load_token_rates() is None:
+    if args.max_cost is not None and load_token_rates() is None:
         raise ValueError("--max-cost requires BEAR_INPUT_USD_PER_MILLION and BEAR_OUTPUT_USD_PER_MILLION.")
 
     output_dir = args.output.resolve()
@@ -333,18 +320,19 @@ async def main_async(args: argparse.Namespace) -> None:
         "cases_file": str(args.cases.resolve()),
         "cases_sha256": hashlib.sha256(args.cases.read_bytes()).hexdigest(),
         "case_ids": [case["task_id"] for case in cases],
-        "git_head": _git_head(), "model": model, "api_base": api_base,
+        "git_head": _git_head(), "model": model,
         "api_protocol": "openai" if use_openai else "anthropic",
         "source_sha256": {
             str(path): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in (Path(__file__), Path(__file__).with_name("agent.py"), Path(__file__).with_name("session_memory.py"))
+            for path in (Path(__file__), *(Path(__file__).with_name(name)
+                for name in ("agent.py", "context.py", "session_memory.py", "model_adapter.py")))
         },
         "fold_threshold": args.fold_threshold, "max_turns": args.max_turns,
         "max_fold_limit": args.max_fold_limit, "fold_memory_mode": args.fold_memory_mode,
         "fold_after_turn": args.fold_after_turn,
         "max_cost_approx_usd": args.max_cost, "timeout_seconds": args.timeout,
         "score_mode": args.score_mode, "text_only": args.text_only,
-        "tool_names": sorted(READ_ONLY_TOOLS),
+        "tool_names": sorted(READ_ONLY_TOOLS), "fold_on_additional_tools": ["compact_context"],
         "notes": "Same cases run in both conditions. Three memories are generated in parallel, with at most three folds by default, following DeepAgent's mechanism. BearCode uses a different tool environment and exact/normalized string matching is not the official GAIA/HLE judge. Main and side token counts are separate.",
     })
     rows: list[dict[str, Any]] = []

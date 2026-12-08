@@ -8,7 +8,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 from typing import Iterator
 
-from agents.tools import subprocess_environment
+from agents.permissions import protected_edit, protected_path
+from agents.process import subprocess_environment
 
 
 class RepositoryError(RuntimeError):
@@ -53,14 +54,6 @@ def relative_path(value: str) -> str:
     return path.as_posix()
 
 
-def protected_path(path: str) -> bool:
-    parts = PurePosixPath(path.lower()).parts
-    return any(part in {".git", ".bear", ".venv", ".idea", ".mcp.json"} for part in parts) or any(
-        part == ".env" or (part.startswith(".env.") and part not in {".env.example", ".env.sample", ".env.template"})
-        for part in parts
-    )
-
-
 class Repository:
     def __init__(self, path: Path):
         self.path = Path(os.fsdecode(git(path.resolve(), "rev-parse", "--show-toplevel").rstrip(b"\r\n"))).resolve()
@@ -84,9 +77,19 @@ class Repository:
         )
         return result.decode("utf-8", errors="replace")
 
+    def source_lines(self, commit: str, path: str, *, max_bytes: int | None = None) -> list[str]:
+        location = f"{commit}:{path}"
+        if max_bytes is not None and int(git(self.path, "cat-file", "-s", location)) > max_bytes:
+            raise RepositoryError(f"{path} exceeds the source preview size limit.")
+        data = git(self.path, "cat-file", "blob", location)
+        if not data:
+            return []
+        # Git counts LF-delimited lines, including when a line contains other Unicode separators.
+        lines = data.removesuffix(b"\n").decode("utf-8", errors="replace").split("\n")
+        return [line.removesuffix("\r") for line in lines]
+
     def line(self, commit: str, path: str, line: int) -> str:
-        data = git(self.path, "cat-file", "blob", f"{commit}:{path}")
-        lines = data.decode("utf-8", errors="replace").splitlines()
+        lines = self.source_lines(commit, path)
         if line <= 0 or line > len(lines):
             raise RepositoryError(f"The reported line is outside {path}.")
         return lines[line - 1]
@@ -128,7 +131,7 @@ class Snapshot:
         diff_args = ("diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv")
         paths = path_list(self.git(*diff_args, "--name-only", "-z", self.commit, "--"))
         for path in paths:
-            if protected_path(path) or path.casefold() in protected or PurePosixPath(path).name.casefold() == "conftest.py":
+            if protected_path(path) or protected_edit(path, protected):
                 raise RepositoryError(f"The patch changes a protected file: {path}")
         return self.git(*diff_args, "--binary", "--full-index", self.commit, "--"), paths
 

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 from agents.online_skill_evolution import online_ingest
+from agents.skill_evolution import ONLINE_PROVENANCE_LOG, merge_checklist, record_skill_event
 from agents.skills import load_skill_file
 from agents.storage import atomic_write_text
 
@@ -56,9 +57,8 @@ def propose(review_path: Path, finding_id: str | None, note: str, rule: str, out
     if rule.casefold() in bullets:
         run.finish("duplicate")
         return run.path
-    section = "\n" if "\n## Team feedback\n" in current else "\n\n## Team feedback\n\n"
-    candidate = current.rstrip() + section + f"- {rule}\n"
-    _save_candidate(run, current, candidate, rule=rule)
+    candidate, version = merge_checklist(current, f"- {rule}")
+    _save_candidate(run, current, candidate, rule=rule, version=version)
     return run.path
 
 
@@ -77,16 +77,10 @@ async def evolve_feedback(review_path: Path, finding_id: str | None, note: str, 
         {"role": "assistant", "content": json.dumps({"summary": report.get("summary", ""), "finding": finding}, ensure_ascii=False)},
         {"role": "user", "content": note},
     ]
-    reference = {"name": skill.name, "description": skill.description, "when_to_use": skill.when_to_use, "source": "project"}
-
-    async def approve_draft(_: str) -> bool:
-        return True
-
     try:
         async with model.skill_query(draft, run) as side_query:
             result = await asyncio.wait_for(online_ingest(
-                messages=messages, side_query=side_query, retrieved_reference=reference,
-                project_root=draft, existing_skill=skill.name, confirm_write=approve_draft,
+                messages=messages, side_query=side_query, skill=skill,
             ), model.timeout)
     except asyncio.CancelledError:
         run.finish("interrupted")
@@ -98,11 +92,14 @@ async def evolve_feedback(review_path: Path, finding_id: str | None, note: str, 
         reason = model_failure(exc)
         run.finish("provider_error" if provider_error(reason) else "failed", reason=reason)
         return run.path, run.details
-    run.write("evolution.json", result)
+    record_skill_event(draft, ONLINE_PROVENANCE_LOG, event="online_ingest", skill=skill.name,
+                       review_run_id=report["run_id"], finding_id=finding_id, action=result["action"], ok=result["ok"],
+                       evidence=result.get("candidate", {}).get("evidence"))
     if result["ok"] and result["action"] == "merge":
         try:
-            _save_candidate(run, current, skill_file.read_text(encoding="utf-8"),
-                            skill=skill.name, version=result.get("version"), action="merge")
+            candidate, version = merge_checklist(current, result["guidance"])
+            _save_candidate(run, current, candidate, skill=skill.name, version=version, action="merge")
+            result["version"] = version
         except ValueError as exc:
             run.finish("failed", reason=str(exc))
     elif result["ok"]:
@@ -110,15 +107,19 @@ async def evolve_feedback(review_path: Path, finding_id: str | None, note: str, 
     else:
         reason = result.get("error") or result["action"]
         run.finish("provider_error" if provider_error(reason) else "failed", reason=reason)
+    run.write("evolution.json", result)
     return run.path, run.details
 
 
 def publish(candidate_dir: Path, skill: Path) -> str:
-    candidate = (candidate_dir / "candidate-skill.md").read_text(encoding="utf-8")
+    candidate_file = candidate_dir / "candidate-skill.md"
+    candidate = candidate_file.read_text(encoding="utf-8")
     metadata = json.loads((candidate_dir / "candidate.json").read_text(encoding="utf-8"))
     digest = _digest(candidate)
     if digest != metadata["candidate_sha256"]:
         raise ValueError("The proposed checklist has changed since the proposal was written.")
+    if len(candidate) > 24_000 or load_skill_file(candidate_file) is None:
+        raise ValueError("The candidate is not a valid Review checklist.")
     skill = skill.resolve(strict=True)
     lock = skill.with_name(skill.name + ".publish.lock")
     descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)

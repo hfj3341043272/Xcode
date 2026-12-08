@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 from xml.etree import ElementTree
 
-from agents.tools import _bounded_output, stop_subprocess, subprocess_environment
+from agents.process import bounded_output, stop_subprocess, subprocess_environment
 
 from .workspace import RepositoryError, relative_path
 
@@ -94,7 +94,7 @@ class PytestRunner:
                 )
                 assert process.stdout is not None
                 output, code = await asyncio.wait_for(
-                    asyncio.gather(_bounded_output(process.stdout), process.wait()), self.timeout,
+                    asyncio.gather(bounded_output(process.stdout), process.wait()), self.timeout,
                 )
                 outcome = _pytest_outcome(xml, code)
             except asyncio.TimeoutError:

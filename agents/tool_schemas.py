@@ -1,0 +1,76 @@
+"""The parameter models used both at the API boundary and at execution."""
+
+from __future__ import annotations
+
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+NonEmpty = Annotated[str, Field(min_length=1)]
+Positive = Annotated[int, Field(ge=1)]
+
+
+class ToolArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class ReadFileArgs(ToolArgs):
+    file_path: NonEmpty
+    start_line: Positive = 1
+    end_line: Positive | None = None
+
+    @model_validator(mode="after")
+    def check_range(self) -> ReadFileArgs:
+        if self.end_line is not None and self.end_line < self.start_line:
+            raise ValueError("end_line must be greater than or equal to start_line.")
+        return self
+
+
+class ListFilesArgs(ToolArgs):
+    pattern: NonEmpty
+    path: NonEmpty = "."
+
+
+class GrepSearchArgs(ToolArgs):
+    pattern: NonEmpty
+    path: NonEmpty = "."
+    include: NonEmpty | None = None
+
+
+class EditFileArgs(ToolArgs):
+    file_path: NonEmpty
+    old_string: NonEmpty
+    new_string: str
+
+
+class WriteFileArgs(ToolArgs):
+    file_path: NonEmpty
+    content: str
+
+
+class CompactContextArgs(ToolArgs):
+    reason: str = ""
+
+
+class ExploreArgs(ToolArgs):
+    type: Literal["explore"]
+    description: NonEmpty
+    prompt: NonEmpty
+
+
+class ReviewDiffArgs(ToolArgs):
+    path: NonEmpty | None = None
+    offset: int = Field(0, ge=0)
+    context_lines: int = Field(3, ge=0, le=40, description="Lines to show around each diff hunk or requested source line.")
+    source_line: Positive | None = Field(None, description="Read source near this line on the selected side.")
+    side: Literal["old", "new"] = Field("new", description="Source revision to read when source_line is set.")
+
+    @model_validator(mode="after")
+    def check_source_window(self) -> ReviewDiffArgs:
+        if self.source_line is not None and (self.path is None or self.offset != 0):
+            raise ValueError("source_line requires a changed file path and offset 0.")
+        return self
+
+
+class VerifyFixTestsArgs(ToolArgs):
+    pass

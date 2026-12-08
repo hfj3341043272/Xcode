@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from .demo import build_demo
-from .evaluation import evaluate, resume_evaluation, validate_manifest
+from .evaluation import REVIEW_GROUPS, evaluate, resume_evaluation, validate_manifest
 from .feedback import evolve_feedback, propose, publish
 from .fix import TestPlan, fix, fix_from_review
 from .review import DEFAULT_SKILL, review
@@ -36,6 +36,10 @@ def _model(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--api-protocol", choices=("openai", "anthropic"))
     parser.add_argument("--max-turns", type=_positive, default=18)
     parser.add_argument("--timeout", type=_positive, default=180, help="Model task timeout in seconds")
+    parser.add_argument("--max-tokens", type=_positive, help="Stop before another model call at this cumulative token budget")
+    parser.add_argument("--max-cost", type=float, help="Stop at this estimated USD budget with token rates configured")
+    parser.add_argument("--fold-memory-mode", choices=("single_json", "three_parallel"), default="single_json")
+    parser.add_argument("--thinking", action="store_true", help="Request native thinking for a supported model")
 
 
 def _testing(parser: argparse.ArgumentParser, *, required: bool = False) -> None:
@@ -96,6 +100,9 @@ def _arguments() -> argparse.Namespace:
     _model(benchmark)
     _testing(benchmark)
     benchmark.add_argument("--cases", type=Path, required=True)
+    benchmark.add_argument("--case", dest="case_ids", action="append", default=[], help="Run only the given case ID (repeatable)")
+    benchmark.add_argument("--review-group", choices=REVIEW_GROUPS, action="append",
+                           help="Run only this Review group (repeatable)")
     benchmark.add_argument("--validate-only", action="store_true", help="Check review anchors and test cases without a model")
     benchmark.add_argument("--skill", type=Path, default=DEFAULT_SKILL)
     benchmark.add_argument("--evolved-skill", type=Path)
@@ -119,10 +126,13 @@ async def _run(args: argparse.Namespace) -> int:
     if args.command in {"fix", "eval"} and (args.local_tests or args.image):
         runner = PytestRunner(local=args.local_tests, image=args.image, timeout=args.test_timeout)
     if args.command == "eval" and args.validate_only:
-        out, report = await validate_manifest(args.cases, output=args.output, runner=runner, progress=_eval_progress)
+        out, report = await validate_manifest(args.cases, output=args.output, runner=runner, progress=_eval_progress,
+                                              case_ids=tuple(args.case_ids))
         print(f"eval validation: {report['valid']}/{report['total']} valid\n{out}")
         return 0 if report["status"] == "complete" else 1
-    model = Model.configured(name=args.model, protocol=args.api_protocol, max_turns=args.max_turns, timeout=args.timeout)
+    model = Model.configured(name=args.model, protocol=args.api_protocol, max_turns=args.max_turns, timeout=args.timeout,
+                             max_tokens=args.max_tokens, max_cost=args.max_cost, fold_memory_mode=args.fold_memory_mode,
+                             thinking=args.thinking)
     if args.command == "review":
         out, report = await review(
             Repository(args.repo), args.base, args.head, focus=args.focus, skill=None if args.no_skill else args.skill,
@@ -146,7 +156,9 @@ async def _run(args: argparse.Namespace) -> int:
         )
     else:
         out, report = await evaluate(args.cases, model=model, output=args.output, runner=runner,
-                                     baseline_skill=args.skill, evolved_skill=args.evolved_skill, progress=_eval_progress)
+                                     baseline_skill=args.skill, evolved_skill=args.evolved_skill, progress=_eval_progress,
+                                     case_ids=tuple(args.case_ids),
+                                     review_groups=tuple(args.review_group) if args.review_group else None)
         print(json.dumps(report["summary"], ensure_ascii=False, indent=2))
     print(f"{args.command}: {report['status']}\n{out}")
     return 0 if report["status"] == "complete" else 1

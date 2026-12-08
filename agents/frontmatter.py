@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 import yaml
@@ -71,23 +70,6 @@ def parse_frontmatter(content: str) -> FrontmatterResult:
                 raise ValueError("Frontmatter must be a YAML mapping.")
             return FrontmatterResult(meta=meta, body="".join(lines[idx + 1:]))
     raise ValueError("Markdown frontmatter has no closing '---'.")
-
-
-def read_frontmatter_header(path: Path) -> dict[str, Any]:
-    """Read only a bounded header, including its delimiters."""
-    with path.open("rb") as handle:
-        first = handle.readline(MAX_HEADER_BYTES + 1)
-        if first.decode("utf-8-sig", errors="replace").rstrip() != "---":
-            return {}
-        header = bytearray(first)
-        while len(header) < MAX_HEADER_BYTES:
-            line = handle.readline(MAX_HEADER_BYTES - len(header) + 1)
-            if not line:
-                break
-            header.extend(line)
-            if len(header) <= MAX_HEADER_BYTES and line.rstrip() == b"---":
-                return parse_frontmatter(header.decode("utf-8-sig")).meta
-    raise ValueError("Markdown frontmatter is too large or has no closing '---'.")
 
 
 def format_frontmatter(meta: dict[str, Any], body: str) -> str:
