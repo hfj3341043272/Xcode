@@ -6,12 +6,16 @@ import hashlib
 import json
 from pathlib import Path
 
-from agents.tools import ToolResult
+from agents.permissions import protected_path
+from agents.storage import atomic_write_bytes
+from agents.tool_registry import ToolContext, ToolResult, ToolSpec
+from agents.tool_schemas import VerifyFixTestsArgs
+from agents.tools import file_registry
 
 from .review import read_review
-from .runtime import Model, Run, file_tools, model_failure, path_guard, provider_error
+from .runtime import Model, Run, model_failure, provider_error
 from .sandbox import PytestRunner, test_file
-from .workspace import Repository, RepositoryError, protected_path
+from .workspace import Repository, RepositoryError
 
 
 @dataclass(frozen=True)
@@ -66,6 +70,10 @@ def correct_baseline(results: list[dict]) -> bool:
     )
 
 
+def _tests_passed(results: list[dict]) -> bool:
+    return bool(results) and all(result["outcome"] == "passed" for result in results)
+
+
 def _failure_evidence(run: Run, results: list[dict], visible_sources: dict[str, str]) -> str:
     evidence = []
     for item in [item for item in results if item["outcome"] == "failed"][:3]:
@@ -102,8 +110,20 @@ async def fix(
     status, reason = "failed", None
     baseline, verification, changed = [], [], []
     patch_hash = tokens = None
+    patch_source = None
     protected = plan.protected()
     visible_sources: dict[str, str] = {}
+
+    async def verify_candidate(candidate: bytes, phase: str) -> tuple[list[dict], str | None]:
+        try:
+            observations = await check_tests(
+                repo, commit, plan, runner, run, phase, patch=candidate, test_patch=test_patch,
+            )
+        except RepositoryError as exc:
+            run.event({"event": "fix_candidate_rejected", "phase": phase, "reason": str(exc)})
+            return [], str(exc)
+        return observations, None if _tests_passed(observations) else "clean_verification_failed"
+
     try:
         baseline = await check_tests(repo, commit, plan, runner, run, "baseline",
                                      test_patch=test_patch, visible_sources=visible_sources)
@@ -112,10 +132,10 @@ async def fix(
         else:
             with repo.snapshot(commit) as snapshot:
                 attempts = 0
-                verified_patch: bytes | None = None
+                verified_candidate: tuple[bytes, list[str]] | None = None
 
-                async def run_tests(arguments: dict) -> ToolResult:
-                    nonlocal attempts, verified_patch
+                async def run_tests(arguments: VerifyFixTestsArgs, context: ToolContext) -> ToolResult:
+                    nonlocal attempts, verified_candidate
                     patch, paths = snapshot.patch(protected)
                     if patch:
                         attempts += 1
@@ -129,29 +149,35 @@ async def fix(
                          "output": (run.path / item["log"]).read_text(encoding="utf-8")[-1800:]}
                         for item in observations
                     ]
-                    passed = all(item["outcome"] == "passed" for item in observations)
-                    if passed:
-                        verified_patch = patch
+                    passed = _tests_passed(observations)
+                    if patch and passed:
+                        verified_candidate = patch, paths
                     return ToolResult(json.dumps({
                         "changed_files": paths, "tests": response,
                         "review_patch": patch[:2800].decode("utf-8", errors="replace"),
                     }, ensure_ascii=False), ok=passed)
 
                 def fix_verified() -> bool:
-                    return verified_patch is not None and snapshot.patch(protected)[0] == verified_patch
+                    if verified_candidate is None:
+                        return False
+                    try:
+                        return snapshot.patch(protected)[0] == verified_candidate[0]
+                    except RepositoryError:
+                        return False
 
-                test_tool = {
-                    "name": "verify_fix_tests",
-                    "description": "Run the fixed set of acceptance tests on a disposable snapshot of your current changes.",
-                    "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
-                }
+                registry = file_registry(edit=True)
+                registry.register(ToolSpec(
+                    "verify_fix_tests", "Run the fixed set of acceptance tests on a disposable snapshot of your current changes.",
+                    VerifyFixTestsArgs, run_tests,
+                ))
                 try:
                     result = await model.run(
                         workspace=snapshot.path, run=run, edit=True,
                         instructions=(
                             "Fix the reported correctness defect in the repository snapshot. Start with the visible failure evidence. "
-                            "Use grep_search for focused symbols or error messages, then read the enclosing functions by line range. "
-                            "When the cause is supported by the code, make a focused edit and use verify_fix_tests. "
+                            "Use grep_search for the nearest relevant symbol or error message, then read a focused line range. "
+                            "Once the cause is supported by the code, make a focused edit promptly so there is time to verify and revise it. "
+                            "Use verify_fix_tests after the edit and use any failing test output to guide the next edit. "
                             "After testing, inspect the patch against a different valid input that follows the same contract. "
                             "Check related branches or defaults so the implementation fixes the general cause. "
                             "The supplied acceptance tests and pytest configuration are protected. "
@@ -160,8 +186,7 @@ async def fix(
                         prompt=(f"Issue at {commit}:\n{issue}\n\nFailing nodes: {', '.join(plan.fail_to_pass)}\n"
                                 f"Regression nodes: {', '.join(plan.pass_to_pass)}\n\n"
                                 f"Visible baseline evidence\n{_failure_evidence(run, baseline, visible_sources)}"),
-                        tools=[*file_tools(edit=True), test_tool], handlers={"verify_fix_tests": run_tests},
-                        path_guard=path_guard(snapshot.path, protected, tool_results=run.path / "tool-results"),
+                        registry=registry, protected=protected,
                         fix_verified=fix_verified,
                     )
                     tokens = result["tokens"]
@@ -170,23 +195,34 @@ async def fix(
                     reason = "model_timeout"
                 except Exception as exc:
                     reason = model_failure(exc)
-                patch, changed = snapshot.patch(protected)
+                try:
+                    patch, changed = snapshot.patch(protected)
+                except RepositoryError as exc:
+                    if verified_candidate is None:
+                        raise
+                    run.event({"event": "fix_candidate_rejected", "phase": "export", "reason": str(exc)})
+                    patch, changed = b"", []
+
+            if patch:
+                patch_source = "final_candidate"
+                verification, reason = await verify_candidate(patch, "clean-verify")
+            if verified_candidate and verified_candidate[0] != patch and (not patch or reason is not None):
+                saved_patch, saved_paths = verified_candidate
+                saved_verification, saved_reason = await verify_candidate(saved_patch, "clean-verify-fallback")
+                if not patch or saved_reason is None:
+                    patch, changed = saved_patch, saved_paths
+                    verification, reason = saved_verification, saved_reason
+                    patch_source = "verified_candidate"
+                    run.event({"event": "fix_fallback_selected", "passed": saved_reason is None})
+
             if not patch:
                 reason = reason or "no_patch"
                 if provider_error(reason):
                     status = "provider_error"
             else:
-                (run.path / "patch.diff").write_bytes(patch)
+                atomic_write_bytes(run.path / "patch.diff", patch)
                 patch_hash = hashlib.sha256(patch).hexdigest()
-                status = "partial"
-                verification = await check_tests(
-                    repo, commit, plan, runner, run, "clean-verify", patch=patch, test_patch=test_patch,
-                )
-                if all(item["outcome"] == "passed" for item in verification):
-                    status = "complete"
-                    reason = None
-                else:
-                    reason = "clean_verification_failed"
+                status = "complete" if reason is None else "partial"
     except asyncio.CancelledError:
         run.finish("interrupted")
         raise
@@ -194,9 +230,9 @@ async def fix(
         reason = str(exc)
     report = {
         **run.details, "version": 1, "kind": "repository-fix", "status": status, "reason": reason,
-        "baseline": baseline, "verification": verification, "patch_sha256": patch_hash,
+        "baseline": baseline, "verification": verification, "patch_sha256": patch_hash, "patch_source": patch_source,
         "changed_files": changed, "tokens": tokens,
     }
     run.write("fix.json", report)
-    run.finish(status, reason=reason, tokens=tokens, patch_sha256=patch_hash)
+    run.finish(status, reason=reason, tokens=tokens, patch_sha256=patch_hash, patch_source=patch_source)
     return run.path, report

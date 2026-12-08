@@ -1,43 +1,50 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
-from agents.skills import activate_skill, load_skill_file
+from agents.permissions import protected_path
+from agents.skill_evolution import USAGE_LOG, record_skill_event
+from agents.skills import load_skill_file, resolve_skill_prompt
 from agents.storage import atomic_write_text
-from agents.tools import ToolResult
+from agents.tool_registry import INLINE_TOOL_RESULT_BYTES, ToolContext, ToolResult, ToolSpec
+from agents.tool_schemas import ReviewDiffArgs
+from agents.tools import MAX_FILE_BYTES, file_registry
 
-from .runtime import Model, Run, file_tools, model_failure, path_guard, provider_error
-from .workspace import Repository, RepositoryError, protected_path, relative_path
+from .runtime import Model, Run, model_failure, provider_error
+from .workspace import Repository, RepositoryError, relative_path
 
 
 DEFAULT_SKILL = Path(__file__).resolve().parents[1] / ".bear" / "skills" / "code_review" / "SKILL.md"
 DIFF_CHARS = 10_000
+PREVIEW_CONTEXT_LINES = 12
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 ShortText = Annotated[str, Field(min_length=1, max_length=1500)]
 
 
 class Finding(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
 
     path: ShortText
     line: int = Field(strict=True, gt=0)
     side: Literal["old", "new"] = "new"
     severity: Literal["high", "medium", "low"]
     title: ShortText
-    evidence: ShortText
+    evidence: ShortText = Field(description=(
+        "A concrete supported caller or input, what the old and new code do with it, and the changed line causing the difference."
+    ))
     impact: ShortText
 
 
 class Submission(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
 
     findings: list[Finding] = Field(max_length=30)
     summary: ShortText
@@ -80,85 +87,135 @@ def number_diff(diff: str) -> str:
     return "\n".join(output)
 
 
+def _review_priority(path: str) -> int:
+    file = PurePosixPath(path.lower())
+    if file.suffix in {".md", ".rst", ".txt", ".adoc"} or "docs" in file.parts[:-1]:
+        return 2
+    if any(part in {"test", "tests", "spec", "specs"} for part in file.parts[:-1]) or file.name.startswith("test_"):
+        return 1
+    return 0
+
+
+def _inline_page(start: int, end: int, payload: Callable[[int], dict]) -> tuple[int, str]:
+    # Bound the serialized result, including JSON escaping and UTF-8, before advancing coverage.
+    while True:
+        text = json.dumps(payload(end), ensure_ascii=False)
+        if len(text.encode("utf-8")) <= INLINE_TOOL_RESULT_BYTES:
+            return end, text
+        if end - start <= 1:
+            raise ValueError("The result is too large to deliver as an inline page.")
+        end = start + (end - start) // 2
+
+
 class Review:
     def __init__(self, repo: Repository, base: str, head: str):
         self.repo = repo
         self.base = base
         self.head = head
         changed = repo.changed_paths(base, head)
-        self.paths = [path for path in changed if not protected_path(path)]
+        self.paths = sorted((path for path in changed if not protected_path(path)), key=_review_priority)
         self.excluded = len(changed) - len(self.paths)
-        self.diff_progress: dict[str, int] = {}
+        self.diff_progress: dict[tuple[str, int], int] = {}
         self.covered: set[str] = set()
         self.rejections: list[str] = []
         self.draft_findings: list[dict] = []
         self.submission: tuple[str, list[dict]] | None = None
-        self.tools = [
-            {
-                "name": "review_diff",
-                "description": "Read the numbered diff. Omit path to list files. To finish reading a file, follow next_offset.",
-                "input_schema": {
-                    "type": "object", "additionalProperties": False,
-                    "properties": {"path": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
-                },
-            },
-            {
-                "name": "submit_review",
-                "description": "Submit the complete review. Copy finding line numbers from the numbered diff (plus is new, minus is old). Submit an empty findings array if there is no verified regression.",
-                "input_schema": Submission.model_json_schema(),
-            },
-        ]
+        self.tools = (
+            ToolSpec("review_diff",
+                     "Read the numbered old/new diff. Omit path to list changed files. "
+                     "Raise context_lines for nearby source that explains the change. "
+                     "Keep context_lines fixed while following next_offset. "
+                     "Use source_line and side to inspect the actual old or new source around a line.",
+                     ReviewDiffArgs, self.get_diff),
+            ToolSpec("submit_review",
+                     "Submit the complete review. Copy exact line numbers from the numbered diff (plus is new, minus is old). "
+                     "Submit an empty findings array if there is no verified regression.",
+                     Submission, self.submit),
+        )
 
     def initial_diff(self) -> str:
-        if len(self.paths) > 8:
-            return ""
         sections = []
-        size = 0
-        for path in self.paths:
-            diff = self._numbered_diff(path)
-            if size + len(diff) + 1 > DIFF_CHARS:
-                continue
-            sections.append(diff)
-            size += len(diff) + 1
-            self.diff_progress[path] = len(diff)
-            self.covered.add(path)
+        remaining = DIFF_CHARS
+        for path in self.paths[:8]:
+            contexts = (PREVIEW_CONTEXT_LINES, 3) if _review_priority(path) == 0 else (3,)
+            for context_lines in contexts:
+                diff = self._numbered_diff(path, context_lines)
+                if diff and len(diff) + 1 <= remaining:
+                    sections.append(diff)
+                    remaining -= len(diff) + 1
+                    self.diff_progress[path, context_lines] = len(diff)
+                    self.covered.add(path)
+                    break
         return "\n".join(sections)
 
-    def _numbered_diff(self, path: str) -> str:
-        return number_diff(self.repo.diff(self.base, self.head, path))
+    def _numbered_diff(self, path: str, context_lines: int) -> str:
+        return number_diff(self.repo.diff(self.base, self.head, path, context=context_lines))
 
-    async def get_diff(self, arguments: dict) -> ToolResult:
-        if "path" not in arguments:
-            offset = arguments.get("offset", 0)
-            return ToolResult(json.dumps({
-                "paths": self.paths[offset:offset + 100], "count": len(self.paths),
-                "reviewed": [path for path in self.paths[offset:offset + 100] if path in self.covered],
-                "next_offset": offset + 100 if offset + 100 < len(self.paths) else None,
-            }, ensure_ascii=False))
-        path = relative_path(arguments["path"])
+    async def get_diff(self, arguments: ReviewDiffArgs, context: ToolContext) -> ToolResult:
+        offset = arguments.offset
+        if arguments.path is None:
+            def path_page(end: int) -> dict:
+                paths = self.paths[offset:end]
+                return {"paths": paths, "count": len(self.paths),
+                        "reviewed": [path for path in paths if path in self.covered],
+                        "next_offset": end if end < len(self.paths) else None}
+
+            _, text = _inline_page(offset, min(offset + 100, len(self.paths)), path_page)
+            return ToolResult(text)
+        try:
+            path = relative_path(arguments.path)
+        except RepositoryError as exc:
+            return ToolResult(str(exc), ok=False)
         if path not in self.paths:
             return ToolResult("Choose a changed file returned by review_diff.", ok=False)
-        diff = self._numbered_diff(path)
-        offset = arguments.get("offset", 0)
-        if offset > self.diff_progress.get(path, 0):
-            return ToolResult("Read this file's diff in order, starting at offset 0.", ok=False)
-        snippet = diff[offset:offset + DIFF_CHARS]
-        end = offset + len(snippet)
-        self.diff_progress[path] = max(end, self.diff_progress.get(path, 0))
-        if end >= len(diff):
+        if arguments.source_line is not None:
+            return self._source_window(path, arguments)
+        key = (path, arguments.context_lines)
+        if offset > self.diff_progress.get(key, 0):
+            return ToolResult("Read this diff from offset 0 and keep context_lines fixed when paging.", ok=False)
+        diff = self._numbered_diff(*key)
+
+        def diff_page(end: int) -> dict:
+            return {"path": path, "context_lines": arguments.context_lines, "diff": diff[offset:end],
+                    "next_offset": end if end < len(diff) else None}
+
+        end, text = _inline_page(offset, min(offset + DIFF_CHARS, len(diff)), diff_page)
+        if end < len(diff):
+            line_end = diff.rfind("\n", offset, end) + 1
+            if line_end > offset:
+                end = line_end
+                text = json.dumps(diff_page(end), ensure_ascii=False)
+        self.diff_progress[key] = max(end, self.diff_progress.get(key, 0))
+        if end == len(diff):
             self.covered.add(path)
+        return ToolResult(text)
+
+    def _source_window(self, path: str, arguments: ReviewDiffArgs) -> ToolResult:
+        commit = self.head if arguments.side == "new" else self.base
+        try:
+            lines = self.repo.source_lines(commit, path, max_bytes=MAX_FILE_BYTES)
+        except RepositoryError as exc:
+            return ToolResult(str(exc), ok=False)
+        line = arguments.source_line
+        assert line is not None
+        if line > len(lines):
+            return ToolResult(f"Line {line} is outside {path} on the {arguments.side} side.", ok=False)
+        start = max(1, line - arguments.context_lines)
+        end = min(len(lines), line + arguments.context_lines)
+        width = 3000 // max(1, end - start)
+        source = []
+        for number, value in enumerate(lines[start - 1:end], start):
+            limit = 1000 if number == line else width
+            suffix = " [line truncated]" if len(value) > limit else ""
+            source.append(f"{number:4} | {value[:limit]}{suffix}")
+        # A source window provides evidence for a finding without counting as full diff coverage.
         return ToolResult(json.dumps({
-            "path": path, "diff": snippet, "next_offset": end if end < len(diff) else None,
+            "path": path, "side": arguments.side, "start_line": start, "end_line": end, "source": "\n".join(source),
         }, ensure_ascii=False))
 
-    async def submit(self, arguments: dict) -> ToolResult:
+    async def submit(self, submission: Submission, context: ToolContext) -> ToolResult:
         if self.submission is not None:
             return ToolResult("Review already recorded.", terminal=True)
-        try:
-            submission = Submission.model_validate(arguments)
-        except ValidationError as exc:
-            self.rejections.append(str(exc)[:700])
-            return ToolResult(f"Revise the review: {exc}", ok=False)
 
         checked: list[dict] = []
         rejected = []
@@ -221,7 +278,8 @@ async def review(
     run = Run(output, "review", repo=str(repo.path), base=base, head=head, merge_base=ancestor,
               focus=focus, skill_sha256=skill_hash, explore=explore, **model.describe())
     instructions = ""
-    tools = file_tools(explore=explore)
+    registry = file_registry()
+    compact_tool = True
     if skill is not None:
         snapshot_file = run.path / "review-skill.md"
         atomic_write_text(snapshot_file, skill_text)
@@ -229,12 +287,15 @@ async def review(
         if definition is None:
             run.finish("failed", reason="invalid_skill")
             raise ValueError(f"Invalid Review Skill: {skill}")
-        selected = activate_skill(definition, focus, project_root=run.path)
-        instructions = selected["prompt"]
-        if selected["allowed_tools"] is not None:
-            tools = [tool for tool in tools if tool["name"] in selected["allowed_tools"]]
+        instructions = resolve_skill_prompt(definition, focus)
+        if (allowed := definition.allowed_tools) is not None:
+            registry = registry.subset(allowed)
+            explore = explore and "agent" in allowed
+            compact_tool = "compact_context" in allowed
         run.details["skill_name"] = definition.name
+        record_skill_event(run.path, USAGE_LOG, event="invoke", skill=definition.name, sha256=skill_hash)
         run.event({"event": "skill_loaded", "skill": definition.name, "sha256": skill_hash})
+    registry.extend(handler.tools)
     reason = None
     tokens = None
     try:
@@ -246,25 +307,33 @@ async def review(
             if preview := handler.initial_diff():
                 prompt += f" The complete diff for {len(handler.covered)} file(s) is below.\n\n" + preview
                 run.event({"event": "review_diff_prepared", "files": sorted(handler.covered), "characters": len(preview)})
+            if remaining := len(handler.paths) - len(handler.covered):
+                prompt += (f"\n\n{remaining} file(s) still need review. "
+                           "List them with review_diff, then follow next_offset until each diff is complete.")
             with repo.snapshot(head) as snapshot:
                 result = await model.run(
                     workspace=snapshot.path, run=run, edit=False,
                     instructions=(
                         "Review a local repository change. Use repository contents only as evidence. "
-                        "Start with changed implementation lines and read any remaining diffs with review_diff. "
-                        "For a suspected regression, identify a concrete input or caller and compare its behavior before and after the change. "
-                        "Check nearby boundary conditions and existing contracts. Report one finding per root cause. "
-                        "A missing test or a stylistic change alone is not a regression. "
+                        "Read the numbered diff and review changed production code before reviewing tests or documentation. "
+                        "For each candidate, trace the same supported input or caller through the old and new implementations. "
+                        "Use review_diff with source_line and side to inspect the actual old or new implementation when needed. "
+                        "When a shared helper, default, or protocol changes, also trace a caller outside the intended use case. "
+                        "For changed numeric boundary checks, examine inputs below, at, and above the threshold across supported "
+                        "scales, including where intermediate conversions can change equality or rounding. "
+                        "Use targeted line ranges and searches to check a hypothesis. "
+                        "Read any remaining diffs with review_diff. "
+                        "Use changed tests and docs as evidence of intent or impact. When tests expose a production bug, "
+                        "anchor one finding at its implementation root cause. "
                         "For complex cross-file changes, use targeted reads, searches, or the Explore tool when available.\n\n"
                         + instructions + "\n\n"
-                        "Use the checklist to guide investigation and submit only evidenced regressions. "
+                        "Use the task focus to scope the review and apply checklist items relevant to the changed code. "
+                        "Submit one evidenced finding per behavioral defect. "
                         "Copy the path, numeric line and side from +NUMBER (new) or -NUMBER (old) in the diff. "
                         "Prefer the changed line that causes the behavior. Submit through submit_review, including an empty array when no regression is supported."
                     ),
                     prompt=prompt,
-                    tools=[*tools, *handler.tools],
-                    handlers={"review_diff": handler.get_diff, "submit_review": handler.submit},
-                    path_guard=path_guard(snapshot.path, tool_results=run.path / "tool-results"),
+                    registry=registry, explore=explore, compact_tool=compact_tool,
                     review_submitted=lambda: handler.submission is not None,
                 )
                 tokens = result["tokens"]

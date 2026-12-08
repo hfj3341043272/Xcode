@@ -1,26 +1,28 @@
+from __future__ import annotations
+
 import asyncio
 import codecs
 import json
 import os
-import tempfile
-import threading
-import unittest
-from contextlib import redirect_stdout
-from io import StringIO
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from tempfile import TemporaryDirectory
+import tempfile
+import unittest
+from unittest.mock import patch
 
-import httpx2
-from openai import AsyncOpenAI
+from agents.agent import Agent, Budget
+from agents.config import load_env_file, resolve_api_config
+from agents.context import tool_batches
+from agents.frontmatter import format_frontmatter, parse_frontmatter
+from agents.model_response import ModelProtocolError, ModelResponse, TokenUsage, ToolCall
+from agents.permissions import WorkspacePermissions
+from agents.process import subprocess_environment
+from agents.tool_executor import ToolExecutor
+from agents.tool_registry import ToolRegistry, ToolResult, ToolSpec
+from agents.tool_schemas import ReadFileArgs, VerifyFixTestsArgs
+from agents.tools import file_registry
 
-from agents import memory, session
-from agents.agent import Agent, _with_retry
-from agents.frontmatter import format_frontmatter, parse_frontmatter, read_frontmatter_header
-from agents.main import _ConsoleInput, _load_env_file, _resolve_api_config
-from agents.mcp_client import McpManager
-from agents.session_memory import fallback_folded_memory
-from agents.tools import ToolResult, check_permission, execute_tool_result, subprocess_environment
+from harness_fixtures import ScriptedAdapter
 
 
 class FileToolTests(unittest.IsolatedAsyncioTestCase):
@@ -28,11 +30,13 @@ class FileToolTests(unittest.IsolatedAsyncioTestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.workspace = Path(directory.name).resolve()
-        self.state = {}
+        self.permissions = WorkspacePermissions(self.workspace, edit=True)
+        self.executor = ToolExecutor(self.permissions, agent_id="test", observer=lambda _: None)
+        self.registry = file_registry(edit=True)
         self.path = self.workspace / "notes.txt"
 
     async def run_tool(self, name, **arguments):
-        return await execute_tool_result(name, arguments, self.state, workspace=self.workspace)
+        return await self.executor.execute(ToolCall("call", name, arguments), self.registry)
 
     async def test_failed_legacy_encoding_leaves_original_file_intact(self):
         original = "你好，世界\r\n".encode("cp936")
@@ -82,62 +86,22 @@ class FileToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("more than once", result.text)
         self.assertEqual(self.path.read_text(encoding="utf-8"), source)
 
-    async def test_protected_file_and_outside_workspace_are_denied_in_yolo(self):
-        for filename in (".env", str(self.workspace.parent / "outside.txt")):
-            permission = check_permission(
-                "read_file", {"file_path": filename}, "bypassPermissions", workspace=self.workspace,
-            )
-            self.assertEqual(permission["action"], "deny")
+    async def test_protected_and_outside_paths_are_denied(self):
+        for filename in (".env", ".env.production", "../outside.txt", str(self.workspace.parent / "outside.txt")):
+            self.assertFalse((await self.run_tool("read_file", file_path=filename)).ok)
+        for filename in ("conftest.py", ".git/config", "../outside.txt"):
+            self.assertFalse((await self.run_tool("write_file", file_path=filename, content="changed")).ok)
+        self.assertFalse((await self.run_tool("list_files", pattern="../*")).ok)
 
 
-class StateAndConfigTests(unittest.TestCase):
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name).resolve()
-        self.home = self.root / "home"
-        self.home.mkdir()
-        self.workspace = self.root / "project"
-        self.workspace.mkdir()
-
-    def test_yaml_lists_and_long_headers_preserve_the_markdown_body(self):
+class ConfigTests(unittest.TestCase):
+    def test_yaml_lists_preserve_body_and_reject_duplicate_keys(self):
         body = "\n   example\n\n"
         metadata = {"name": "demo", "description": "line one\nline two: with a colon", "allowed-tools": ["read_file"]}
-        self.assertEqual(parse_frontmatter(format_frontmatter(metadata, body)).body, body)
-        path = self.workspace / "SKILL.md"
-        path.write_text("---\n" + "# comment\n" * 35 + format_frontmatter(metadata, body)[4:], encoding="utf-8")
-        self.assertEqual(read_frontmatter_header(path), metadata)
+        result = parse_frontmatter(format_frontmatter(metadata, body))
+        self.assertEqual((result.meta, result.body), (metadata, body))
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             parse_frontmatter("---\nname: first\nname: second\n---\n")
-
-    def test_old_memory_is_copied_and_project_id_survives_a_move(self):
-        with patch.object(Path, "home", return_value=self.home):
-            legacy = memory.get_memory_dir(self.workspace, create=False)
-            legacy.mkdir(parents=True)
-            old = legacy / "review.md"
-            old.write_text(format_frontmatter({"name": "review", "type": "project"}, "Prefer a short summary."), encoding="utf-8")
-            destination = memory.get_memory_dir(self.workspace)
-            moved = self.root / "moved-project"
-            self.workspace.rename(moved)
-            self.assertEqual(memory.get_memory_dir(moved), destination)
-            self.assertEqual((destination / old.name).read_bytes(), old.read_bytes())
-            self.assertEqual([entry.name for entry in memory.list_memories(moved)], ["review"])
-
-    def test_resume_filters_both_project_and_protocol(self):
-        storage = self.root / "sessions"
-        with patch.object(session, "SESSION_DIR", storage):
-            project_id = memory.get_project_id(self.workspace, create=True)
-            rows = [
-                ("aaaaaaaa", {"cwd": str(self.workspace), "updatedAt": "2026-01-01T00:00:00Z"}),
-                ("bbbbbbbb", {"cwd": str(self.workspace), "protocol": "openai", "updatedAt": "2026-01-04T00:00:00Z"}),
-                ("cccccccc", {"cwd": str(self.root / "another"), "updatedAt": "2026-01-06T00:00:00Z"}),
-                ("dddddddd", {"cwd": str(self.root / "moved-from"), "projectId": project_id, "updatedAt": "2026-01-02T00:00:00Z"}),
-            ]
-            for session_id, metadata in rows:
-                session.save_session(session_id, {"metadata": metadata})
-            self.assertEqual(session.get_latest_session_id(self.workspace, protocol="anthropic"), "dddddddd")
-            self.assertEqual(session.get_latest_session_id(self.workspace, protocol="openai"), "bbbbbbbb")
-            self.assertIsNone(session.load_session("../invalid"))
 
     def test_explicit_protocol_selects_the_correct_key_and_base(self):
         config = {
@@ -148,345 +112,223 @@ class StateAndConfigTests(unittest.TestCase):
             "ANTHROPIC_API_KEY": "anthropic-test-key",
         }
         with patch.dict(os.environ, config, clear=True):
-            self.assertEqual(_resolve_api_config(None), (config["API"], config["APIKEY"], False))
-            self.assertEqual(_resolve_api_config(None, "openai"), (None, "openai-test-key", True))
+            self.assertEqual(resolve_api_config(None), (config["API"], config["APIKEY"], False))
+            self.assertEqual(resolve_api_config(None, "openai"), (None, "openai-test-key", True))
         with patch.dict(os.environ, {"OPENAI_API_KEY": "openai-test-key"}, clear=True):
-            self.assertEqual(_resolve_api_config(None), (None, "openai-test-key", True))
+            self.assertEqual(resolve_api_config(None), (None, "openai-test-key", True))
 
-    def test_workspace_dotenv_and_mcp_are_loaded_only_when_trusted(self):
-        config = self.workspace / ".mcp.json"
-        config.write_text(json.dumps({"mcpServers": {"example": {"command": "unused"}}}), encoding="utf-8")
-        with patch.object(Path, "home", return_value=self.home):
-            self.assertEqual(McpManager(workspace=self.workspace)._load_configs(), {})
-            self.assertIn("example", McpManager(workspace=self.workspace, trust_project=True)._load_configs())
-        with patch.object(Path, "cwd", return_value=self.workspace), patch("agents.main.load_dotenv") as load:
-            _load_env_file()
-            self.assertNotEqual(load.call_args.args[0], self.workspace / ".env")
-            load.reset_mock()
-            _load_env_file(trust_project=True)
-            self.assertEqual(load.call_args_list[0].args[0], self.workspace / ".env")
-        with patch.dict(os.environ, {"APIKEY": "token-not-for-subprocess", "BEAR_RUNTIME_TEST": "private"}):
+    def test_workspace_secrets_are_not_read_and_process_environment_excludes_api_key(self):
+        with TemporaryDirectory() as temporary, patch("agents.config.load_dotenv") as load:
+            workspace = Path(temporary)
+            with patch.object(Path, "cwd", return_value=workspace):
+                load_env_file()
+            self.assertNotEqual(load.call_args.args[0], workspace / ".env")
+            self.assertEqual(load.call_args.kwargs, {"override": False})
+        with patch.dict(os.environ, {"APIKEY": "offline-secret", "BEAR_TEST_PRIVATE": "private"}):
             self.assertNotIn("APIKEY", subprocess_environment())
-            self.assertNotIn("BEAR_RUNTIME_TEST", subprocess_environment())
+            self.assertNotIn("BEAR_TEST_PRIVATE", subprocess_environment())
 
 
 class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.workspace = Path(directory.name).resolve()
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name).resolve()
+        self.workspace = self.directory / "repo"
+        self.workspace.mkdir()
+        (self.workspace / "notes.txt").write_text("Example source text", encoding="utf-8")
 
-    def make_agent(self, *, protocol="openai", **kwargs):
-        options = {
-            "model": "offline-model",
-            "api_key": "offline",
-            "api_protocol": protocol,
-            "workspace": self.workspace,
-            "custom_system_prompt": "Test system",
-            "enable_mcp": False,
-            "enable_skill_context": False,
-            "enable_memory_prefetch": False,
-            "persist_sessions": False,
-        }
-        agent = Agent(**(options | kwargs))
+    def agent(self, protocol, responses, **options):
+        adapter = ScriptedAdapter(protocol, responses)
+        agent = Agent(adapter=adapter, system="Analyze a change", registry=file_registry(),
+                      permissions=WorkspacePermissions(self.workspace, archives=self.directory / "archive"), **options)
         self.addAsyncCleanup(agent.aclose)
-        return agent
+        return agent, adapter
 
-    @staticmethod
-    def openai_response(tool_calls=None, content=None):
-        return {
-            "choices": [{
-                "message": {"role": "assistant", "content": content, "tool_calls": tool_calls},
-                "finish_reason": "tool_calls" if tool_calls else "stop",
-            }],
-        }
+    async def test_same_loop_runs_native_batches_and_feeds_validation_errors_back(self):
+        for protocol in ("openai", "anthropic"):
+            with self.subTest(protocol=protocol):
+                trace = []
+                agent, adapter = self.agent(protocol, [
+                    [ToolCall("invalid", "read_file", {"start_line": True}, "Invalid JSON"),
+                     ToolCall("read", "read_file", {"file_path": "notes.txt"})],
+                    [ToolCall("unknown", "run_shell", {}), ToolCall("search", "grep_search", {"pattern": "Example"})],
+                    "Done",
+                ], run_observer=trace.append)
+                result = await agent.run_once("Review the example.")
+                self.assertEqual(result["text"], "Done")
+                self.assertEqual(result["tokens"], {"input": 21, "output": 6})
+                batches = tool_batches(adapter.requests[-1][1], protocol)
+                self.assertEqual([[item.id for item in calls] for _, calls in batches],
+                                 [["invalid", "read"], ["unknown", "search"]])
+                self.assertIn("Invalid tool arguments", batches[0][1][0].block["content"])
+                self.assertIn("Example source text", batches[0][1][1].block["content"])
+                requests = {row["request_id"] for row in trace if row["event"] == "model_request"}
+                self.assertEqual({row["request_id"] for row in trace if row["event"] == "model_response"}, requests)
+                self.assertTrue(all(row["request_id"] in requests for row in trace if row["event"] == "tool_result"))
 
-    async def test_openai_folding_never_passes_an_orphan_tool_result_to_model(self):
-        agent = self.make_agent()
-        agent._openai_messages.extend([
-            {"role": "user", "content": "Previously selected BLUE."},
-            {"role": "assistant", "content": "Remembered."},
+    async def test_missing_and_duplicate_ids_do_not_enter_history(self):
+        for protocol in ("openai", "anthropic"):
+            for ids in ([""], ["same", "same"]):
+                with self.subTest(protocol=protocol, ids=ids):
+                    agent, _ = self.agent(protocol, [[
+                        ToolCall(identifier, "read_file", {"file_path": "notes.txt"}) for identifier in ids
+                    ]])
+                    with self.assertRaisesRegex(ModelProtocolError, "tool call IDs"):
+                        await agent.run_once("Inspect.")
+                    self.assertEqual(len(agent.context.messages), 1)
+                    self.assertFalse(agent.executor.read_versions)
+
+    async def test_terminal_pairs_each_result_and_stops_before_another_request(self):
+        async def submit(args, context):
+            return ToolResult("accepted", terminal=True)
+
+        for protocol in ("openai", "anthropic"):
+            agent, adapter = self.agent(protocol, [[
+                ToolCall("terminal", "submit", {}), ToolCall("second", "read_file", {"file_path": "notes.txt"}),
+            ]])
+            agent.registry.register(ToolSpec("submit", "Submit", VerifyFixTestsArgs, submit))
+            result = await agent.run_once("Submit.")
+            self.assertEqual(result["stop_reason"], "terminal")
+            self.assertEqual(len(adapter.requests), 1)
+            self.assertEqual([item.id for item in tool_batches(agent.context.messages, protocol)[0][1]],
+                             ["terminal", "second"])
+
+    async def test_budget_blocks_batch_and_does_not_execute_tool(self):
+        for budget in (Budget(max_turns=0), Budget(max_tokens=8), Budget(max_cost=0.08, rates=(10_000, 10_000))):
+            with self.subTest(budget=budget):
+                agent, adapter = self.agent("openai", [[ToolCall("read", "read_file", {"file_path": "notes.txt"})]], budget=budget)
+                result = await agent.run_once("Read the source.")
+                self.assertEqual(result["stop_reason"], "budget_exceeded")
+                self.assertFalse(agent.executor.read_versions)
+                self.assertEqual(len(adapter.requests), 1)
+                self.assertIn("skipped", agent.context.messages[-1]["content"])
+        budget = Budget(max_tokens=12)
+        budget.add_usage(TokenUsage(5, 2, cached_input_tokens=8, cache_additional_input_tokens=8), side=True)
+        self.assertEqual(budget.exceeded(include_turns=False), "Token limit reached.")
+
+    async def test_interruption_keeps_completed_results_and_pairs_unfinished_results(self):
+        for protocol in ("openai", "anthropic"):
+            with self.subTest(protocol=protocol):
+                started = asyncio.Event()
+
+                async def wait(args, context):
+                    started.set()
+                    await asyncio.Event().wait()
+
+                trace = []
+                agent, _ = self.agent(protocol, [[
+                    ToolCall("done", "read_file", {"file_path": "notes.txt"}),
+                    ToolCall("interrupt", "wait", {}),
+                    ToolCall("later", "read_file", {"file_path": "notes.txt"}),
+                ]], run_observer=trace.append)
+                agent.registry.register(ToolSpec("wait", "Wait", VerifyFixTestsArgs, wait))
+                task = asyncio.create_task(agent.run_once("Read two files."))
+                await asyncio.wait_for(started.wait(), 2)
+                agent.abort()
+                result = await asyncio.wait_for(task, 2)
+                self.assertEqual(result["stop_reason"], "interrupted")
+                outputs = tool_batches(agent.context.messages, protocol)[0][1]
+                self.assertEqual([item.id for item in outputs], ["done", "interrupt", "later"])
+                self.assertEqual([row["ok"] for row in trace if row["event"] == "tool_result"], [True, False, False])
+                self.assertIn("interrupted", outputs[-1].block["content"])
+
+    async def test_incomplete_length_response_discards_all_tool_calls(self):
+        agent, _ = self.agent("openai", [
+            ModelResponse("part", "length", TokenUsage(3, 2),
+                          (ToolCall("bad", "read_file", {"file_path": "notes.txt"}),), ended_early=True),
         ])
-        history = []
+        result = await agent.run_once("Inspect.")
+        self.assertEqual((result["text"], result["stop_reason"]), ("part", "length"))
+        self.assertFalse(agent.executor.read_versions)
+        self.assertNotIn("tool_calls", agent.context.messages[-1])
 
-        async def stream():
-            history.append([dict(message) for message in agent._openai_messages])
-            if len(history) == 1:
-                return self.openai_response([{
-                    "id": "compact", "type": "function",
-                    "function": {"name": "compact_context", "arguments": "{}"},
-                }])
-            agent._emit_text("BLUE")
-            return self.openai_response(content="BLUE")
-
-        with (
-            redirect_stdout(StringIO()),
-            patch.object(agent, "_call_openai_stream", side_effect=stream),
-            patch.object(agent, "_generate_folded_session_memory", side_effect=fallback_folded_memory),
-            patch("agents.agent.save_session") as save_session,
-            patch("agents.agent.save_folded_session_memory") as save_fold,
-        ):
-            result = await agent.run_once("Which color?")
-        self.assertEqual(result["text"], "BLUE")
-        self.assertEqual(agent._fold_count, 1)
-        self.assertTrue(any("BLUE" in (message.get("content") or "") for message in history[1]))
-        self.assertFalse(any(message["role"] == "tool" for message in history[1]))
-        save_session.assert_not_called()
-        save_fold.assert_not_called()
-
-    async def test_batch_checks_plan_mode_before_next_tool(self):
-        agent = self.make_agent(permission_mode="acceptEdits")
-        results = {}
-        calls = [
-            ("first", "enter_plan_mode", {}),
-            ("second", "write_file", {"file_path": "draft.txt", "content": "test"}),
-        ]
-        with redirect_stdout(StringIO()):
-            self.assertTrue((await agent._run_tool_call("tool_search", {"query": "enter_plan_mode"})).ok)
-            self.assertTrue(await agent._execute_tool_batch(calls, results))
-        self.assertEqual(agent.permission_mode, "plan")
-        self.assertTrue(results["first"].ok)
-        self.assertFalse(results["second"].ok)
-        self.assertFalse((self.workspace / "draft.txt").exists())
-
-    async def test_folding_preserves_latest_tool_batch_and_unresolved_error(self):
-        body = "Original evidence\n" * 1500
-        recent = [f"recent-{index}" for index in range(5)]
+    async def test_explore_uses_only_read_tools_and_shared_counters(self):
         for protocol in ("openai", "anthropic"):
-            with self.subTest(protocol=protocol):
-                agent = self.make_agent(protocol=protocol, quiet=True)
-                agent._append_message({"role": "user", "content": "Collect evidence."})
-                for names, ok in [(["retry"], False), (["retry"], True), (["missing"], False), (recent, True)]:
-                    suffix = "ok" if ok else "error"
-                    calls = [(f"{name}-{suffix}", "read_file", {"file_path": f"{name}.txt"}) for name in names]
-                    if agent.use_openai:
-                        agent._append_message({"role": "assistant", "content": None, "tool_calls": [
-                            {"id": call_id, "type": "function",
-                             "function": {"name": name, "arguments": json.dumps(arguments)}}
-                            for call_id, name, arguments in calls
-                        ]})
-                        finish_batch = agent._finish_openai_tool_batch
-                    else:
-                        agent._append_message({"role": "assistant", "content": [
-                            {"type": "tool_use", "id": call_id, "name": name, "input": arguments}
-                            for call_id, name, arguments in calls
-                        ]})
-                        finish_batch = agent._finish_anthropic_tool_batch
-                    results = {}
-                    with patch.object(agent, "_run_tool_call", return_value=ToolResult(body, ok=ok)):
-                        await agent._execute_tool_batch(calls, results)
-                    finish_batch(calls, results)
+            trace = []
+            agent, adapter = self.agent(protocol, [
+                [ToolCall("child", "agent", {"type": "explore", "description": "Locate source", "prompt": "Read notes.txt"})],
+                [ToolCall("read", "read_file", {"file_path": "notes.txt"}),
+                 ToolCall("edit", "write_file", {"file_path": "notes.txt", "content": "Forbidden"}),
+                 ToolCall("outside", "read_file", {"file_path": "../outside.txt"})],
+                "Child answered", "Parent answered",
+            ], explore=True, budget=Budget(max_turns=5), run_observer=trace.append)
+            result = await agent.run_once("Inspect.")
+            self.assertEqual(result["text"], "Parent answered")
+            self.assertEqual(result["tokens"], {"input": 28, "output": 8})
+            self.assertEqual(agent.current_turns, 2)
+            self.assertEqual(set(adapter.requests[1][2]), {"read_file", "list_files", "grep_search"})
+            self.assertIn("agent", adapter.requests[0][2])
+            self.assertIn("Tool not available", json.dumps(adapter.requests[2][1]))
+            self.assertIn("Action denied", json.dumps(adapter.requests[2][1]))
+            self.assertEqual((self.workspace / "notes.txt").read_text(encoding="utf-8"), "Example source text")
+            entered = next(row for row in trace if row["event"] == "explore_started")
+            child = entered["child_agent_session_id"]
+            self.assertTrue(any(row["event"] == "model_request" and row["agent_session_id"] == child for row in trace))
 
-                agent.last_input_token_count = agent.effective_window
-                agent._run_compression_pipeline()
-                before = agent._tool_batches()
-                self.assertNotIn(json.dumps(body), json.dumps(before[0][0]))
-                with (
-                    patch.object(agent, "_generate_folded_session_memory", side_effect=fallback_folded_memory),
-                    patch.object(agent, "_current_task", asyncio.current_task()),
-                ):
-                    self.assertTrue(await agent._compact_conversation())
-                remaining = agent._tool_batches()
-                self.assertEqual([ids for _, ids in remaining],
-                                 [{"missing-error"}, {f"{name}-ok" for name in recent}])
-                for batch, ids in remaining:
-                    self.assertEqual(json.dumps(batch).count(json.dumps(body)), len(ids))
-
-    async def test_mixed_compaction_batch_delivers_results_and_links_request_trace(self):
-        events = []
-        agent = self.make_agent(run_observer=events.append, quiet=True)
-        calls = [
-            {"id": "fold", "type": "function", "function": {"name": "compact_context", "arguments": "{}"}},
-            {"id": "read", "type": "function", "function": {"name": "read_file", "arguments": '{"file_path":"notes.txt"}'}},
-        ]
-        usage = {"prompt_tokens": 20, "completion_tokens": 4}
-        responses = [{**self.openai_response(calls), "usage": usage}, self.openai_response(content="Done.")]
-        with (
-            patch.object(agent, "_call_openai_stream", side_effect=responses),
-            patch.object(agent, "_run_tool_call", return_value=ToolResult("Note contents")) as run_tool,
-        ):
-            await agent.run_once("Read then compact.")
-        run_tool.assert_awaited_once_with("read_file", {"file_path": "notes.txt"})
-        self.assertEqual(len(agent._tool_batches()), 1)
-        self.assertEqual([message["tool_call_id"] for message in agent._openai_messages if message["role"] == "tool"],
-                         ["fold", "read"])
-        start, response, *tools = events[:4]
-        self.assertEqual((start["event"], response["event"]), ("model_request", "model_response"))
-        self.assertEqual(response["tokens"], {"input": 20, "output": 4})
-        self.assertEqual(response["stop_reason"], "tool_calls")
-        for event in [response, *tools]:
-            self.assertEqual(event["request_id"], start["request_id"])
-        self.assertEqual([(event["call_id"], event["ok"]) for event in tools], [("fold", False), ("read", True)])
-
-    async def test_terminal_result_completes_the_batch_without_an_extra_request(self):
-        calls = [("submit", "close_review"), ("other", "record_note")]
-        tools = [{"name": name, "description": name, "input_schema": {"type": "object"}} for _, name in calls]
-
-        async def close_review(arguments):
-            return ToolResult("Recorded", terminal=True)
-
-        async def record_note(arguments):
-            return ToolResult("Note")
-
+    async def test_single_compact_preserves_pair_and_mixed_batch_is_rejected(self):
         for protocol in ("openai", "anthropic"):
-            with self.subTest(protocol=protocol):
-                agent = self.make_agent(protocol=protocol, quiet=True, custom_tools=tools,
-                                        tool_handlers={"close_review": close_review, "record_note": record_note})
-                if agent.use_openai:
-                    target = "_call_openai_stream"
-                    response = self.openai_response([{
-                        "id": call_id, "type": "function", "function": {"name": name, "arguments": "{}"},
-                    } for call_id, name in calls])
-                else:
-                    target = "_call_anthropic_stream"
-                    response = SimpleNamespace(
-                        usage=SimpleNamespace(input_tokens=10, output_tokens=4), stop_reason="tool_use",
-                        content=[SimpleNamespace(type="tool_use", id=call_id, name=name, input={})
-                                 for call_id, name in calls],
-                    )
-                with patch.object(agent, target, side_effect=[response]) as stream:
-                    await agent.run_once("Complete the review.")
-                stream.assert_awaited_once()
-                self.assertEqual(agent._turn_status, "completed")
-                self.assertEqual([ids for _, ids in agent._tool_batches()], [{"submit", "other"}])
-
-    async def test_connection_read_error_retries_only_before_user_visible_output(self):
-        events = []
-        request = AsyncMock(side_effect=[httpx2.ReadError("Disconnected"), "Recovered"])
-        with patch("agents.agent.asyncio.sleep", new_callable=AsyncMock):
-            self.assertEqual(await _with_retry(request, observer=events.append, show_retry=False), "Recovered")
-        self.assertEqual(request.await_count, 2)
-        self.assertEqual(events[0]["error"], "ReadError")
-
-        request = AsyncMock(side_effect=httpx2.ReadError("Disconnected"))
-        with self.assertRaises(httpx2.ReadError):
-            await _with_retry(request, can_retry=lambda: False, show_retry=False)
-        request.assert_awaited_once()
-
-    async def test_interrupted_anthropic_batch_keeps_completed_results_paired(self):
-        agent = self.make_agent(protocol="anthropic")
-        second_tool_started = asyncio.Event()
-
-        async def run_tool(name, arguments):
-            if arguments["file_path"] == "first.txt":
-                return ToolResult("completed")
-            second_tool_started.set()
-            await asyncio.Event().wait()
-
-        response = SimpleNamespace(
-            usage=SimpleNamespace(input_tokens=5, output_tokens=2),
-            stop_reason="tool_use",
-            content=[
-                SimpleNamespace(type="tool_use", id=name, name="read_file", input={"file_path": name + ".txt"})
-                for name in ("first", "second")
-            ],
-        )
-        with (
-            redirect_stdout(StringIO()),
-            patch.object(agent, "_call_anthropic_stream", return_value=response),
-            patch.object(agent, "_run_tool_call", side_effect=run_tool),
-        ):
-            turn = asyncio.create_task(agent.chat("Read two files."))
-            await asyncio.wait_for(second_tool_started.wait(), 2)
-            agent.abort()
-            await asyncio.wait_for(turn, 2)
-        results = agent._anthropic_messages[-1]["content"]
-        self.assertEqual([(item["tool_use_id"], item["is_error"]) for item in results], [("first", False), ("second", True)])
-        self.assertEqual(agent._normalize_anthropic_messages(agent._anthropic_messages), agent._anthropic_messages)
-
-    async def test_restored_same_project_can_read_a_file_using_its_old_absolute_path(self):
-        agent = self.make_agent()
-        project_id = memory.get_project_id(self.workspace, create=True)
-        (self.workspace / "notes.md").write_text("Still in the moved project.", encoding="utf-8")
-        old_workspace = self.workspace.parent / "former-project-path"
-        with redirect_stdout(StringIO()):
-            agent.restore_session({"metadata": {"projectId": project_id, "cwd": str(old_workspace)}})
-            result = await agent._run_tool_call("read_file", {"file_path": str(old_workspace / "notes.md")})
-        self.assertTrue(result.ok)
-        self.assertIn("Still in the moved project.", result.text)
-
-    async def test_deepseek_stream_roundtrips_reasoning_only_when_enabled(self):
-        for thinking in (False, True):
-            request = {}
-
-            def respond(http_request):
-                request.update(json.loads(http_request.content))
-                chunks = []
-                for delta, reason in (
-                    ({"role": "assistant", "reasoning_content": "thought"}, None),
-                    ({"content": "answer"}, "stop"),
-                ):
-                    chunk = {
-                        "id": "test-stream", "object": "chat.completion.chunk", "created": 0, "model": "test-model",
-                        "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
-                    }
-                    chunks.append("data: " + json.dumps(chunk))
-                stream = "\n\n".join([*chunks, "data: [DONE]", ""])
-                return httpx2.Response(200, headers={"Content-Type": "text/event-stream"}, text=stream)
-
-            base_url = "https://api.deepseek.com"
-            http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
-            client = AsyncOpenAI(api_key="offline", base_url=base_url, http_client=http_client)
-            with patch("agents.agent.openai.AsyncOpenAI", return_value=client):
-                agent = self.make_agent(api_base=base_url, thinking=thinking)
-            agent._openai_messages.extend([
-                {"role": "user", "content": "Previous question"},
-                {"role": "assistant", "content": "Previous answer", "reasoning_content": "previous reasoning"},
-                {"role": "user", "content": "New question"},
+            agent, adapter = self.agent(protocol, [
+                [ToolCall("read", "read_file", {"file_path": "notes.txt"})],
+                [ToolCall("mixed", "compact_context", {}), ToolCall("list", "list_files", {"pattern": "*.txt"})],
+                [ToolCall("fold", "compact_context", {"reason": "Old context"})],
+                "Continue",
             ])
+            await agent.run_once("Pin the original acceptance condition.")
+            self.assertEqual(len(adapter.side_requests), 1)
+            self.assertEqual(agent.context.fold_count, 1)
+            self.assertIn("Pin the original acceptance condition", adapter.requests[-1][1][0]["content"])
+            self.assertIn("separately", json.dumps(adapter.requests[-2][1]))
+            self.assertEqual([[item.id for item in batch] for _, batch in tool_batches(adapter.requests[-1][1], protocol)],
+                             [["mixed", "list"], ["fold"]])
 
-            console = StringIO()
-            with redirect_stdout(console):
-                response = await agent._call_openai_stream()
-            expected_type = "enabled" if thinking else "disabled"
-            self.assertEqual(request["thinking"], {"type": expected_type})
-            self.assertEqual("reasoning_content" in request["messages"][2], thinking)
-            self.assertEqual("reasoning_content" in response["choices"][0]["message"], thinking)
-            self.assertEqual("[thinking]" in console.getvalue(), thinking)
+    async def test_registry_rejects_invalid_parameters_before_dispatch(self):
+        agent, _ = self.agent("openai", [])
+        dispatched = []
 
-    async def test_chinese_memory_is_in_first_request(self):
-        home = self.workspace / "home"
-        home.mkdir()
-        agent = self.make_agent(enable_memory_prefetch=True)
-        request_messages = []
+        async def read(args, context):
+            dispatched.append((args, context.path))
+            return ToolResult("Read.")
 
-        async def stream():
-            request_messages.extend(agent._openai_messages)
-            return self.openai_response(content="Okay.")
+        spec = ToolSpec("typed", "Read a bounded range", ReadFileArgs, read, path_field="file_path")
+        registry = ToolRegistry([spec])
+        with self.assertRaisesRegex(ValueError, "already registered"):
+            registry.register(spec)
+        schema = registry.schemas()[0]["input_schema"]
+        self.assertEqual(schema["required"], ["file_path"])
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(schema["properties"]["start_line"]["minimum"], 1)
+        for arguments in ({}, {"file_path": 7}, {"file_path": "notes.txt", "start_line": True},
+                          {"file_path": "notes.txt", "start_line": 0}, {"file_path": "notes.txt", "extra": 2},
+                          {"file_path": "notes.txt", "start_line": 2, "end_line": 1}):
+            with self.subTest(arguments=arguments):
+                self.assertFalse((await agent.executor.execute(ToolCall("one", "typed", arguments), registry)).ok)
+        self.assertEqual(dispatched, [])
+        self.assertTrue((await agent.executor.execute(ToolCall("one", "typed", {"file_path": "notes.txt"}), registry)).ok)
+        self.assertEqual(dispatched[0][1], self.workspace / "notes.txt")
 
-        with patch.object(Path, "home", return_value=home):
-            mem_dir = memory.get_memory_dir(self.workspace)
-            (mem_dir / "review.md").write_text(
-                format_frontmatter({"name": "review", "description": "代码审查", "type": "feedback"}, "先查边界条件"),
-                encoding="utf-8",
-            )
-            side_query = AsyncMock(return_value='{"selected_memories":["review.md"]}')
-            with (
-                redirect_stdout(StringIO()),
-                patch.object(agent, "_build_side_query", return_value=side_query),
-                patch.object(agent, "_call_openai_stream", side_effect=stream),
-            ):
-                await agent.chat("还记得我上次的代码审查偏好吗")
-        side_query.assert_awaited_once()
-        self.assertIn("先查边界条件", request_messages[-1]["content"])
+    async def test_large_result_archive_is_readable_only_via_scoped_read(self):
+        trace = []
+        agent, _ = self.agent("openai", [], run_observer=trace.append)
 
-    async def test_console_input_does_not_hold_the_event_loop(self):
-        reading = threading.Event()
-        unblock = threading.Event()
+        async def big(args, context):
+            return ToolResult("x" * 35_000 + "\narchived line")
 
-        def console_input():
-            reading.set()
-            unblock.wait(timeout=3)
-            return "hello"
+        agent.registry.register(ToolSpec("big", "Large result", VerifyFixTestsArgs, big))
+        result = await agent.executor.execute(ToolCall("large", "big", {}), agent.registry)
+        path = next(row["path"] for row in trace if row["event"] == "tool_archive")
+        self.assertLess(len(result.text), 4500)
+        self.assertTrue(Path(path).is_relative_to(self.directory / "archive"))
+        args = {"file_path": path, "start_line": 2, "end_line": 2}
+        read = await agent.executor.execute(ToolCall("read", "read_file", args), agent.registry)
+        self.assertIn("archived line", read.text)
+        search = await agent.executor.execute(ToolCall("search", "grep_search", {"path": path, "pattern": "archived"}), agent.registry)
+        self.assertFalse(search.ok)
+        self.assertFalse((await agent.executor.execute(ToolCall("read", "read_file", {
+            "file_path": str(self.directory / "archive" / ".." / "outside.txt"),
+        }), agent.registry)).ok)
 
-        with patch("builtins.input", side_effect=console_input):
-            reader = _ConsoleInput()
-            try:
-                received = asyncio.create_task(reader.read())
-                self.assertTrue(await asyncio.to_thread(reading.wait, 2))
-                self.assertFalse(received.done())
-                unblock.set()
-                self.assertEqual(await asyncio.wait_for(received, 2), "hello")
-            finally:
-                unblock.set()
-                reader.close()
+        blocked = WorkspacePermissions(self.workspace, archives=self.directory / "archive" / ".." / "new")
+        executor = ToolExecutor(blocked, agent_id="test", observer=trace.append)
+        self.assertIn("could not be saved", (await executor.execute(ToolCall("big", "big", {}), agent.registry)).text)
+        self.assertFalse((self.directory / "new").exists())

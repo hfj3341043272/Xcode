@@ -6,7 +6,7 @@ if not exist ".venv\Scripts\python.exe" (
     popd
     exit /b 1
 )
-".venv\Scripts\python.exe" -m agents.main %*
+".venv\Scripts\python.exe" -m repo_agent %*
 set "BEAR_EXIT_CODE=%ERRORLEVEL%"
 popd
 exit /b %BEAR_EXIT_CODE%
