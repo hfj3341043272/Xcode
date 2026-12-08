@@ -1,0 +1,27 @@
+diff --git a/test_bear_visible.py b/test_bear_visible.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_visible.py
+@@ -0,0 +1,22 @@
++from pathlib import Path
++import sys
++
++sys.path.insert(0, str(Path(__file__).parent / "src"))
++import click
++from click.testing import CliRunner
++
++
++@click.command()
++@click.option("--format", type=str, is_flag=False, default="text", flag_value="json")
++def cli(format):
++    click.echo(format)
++
++
++def test_use_fallback_when_value_is_omitted():
++    result = CliRunner().invoke(cli, ["--format"])
++    assert (result.exit_code, result.output) == (0, "json\n")
++
++
++def test_use_default_when_option_is_omitted():
++    result = CliRunner().invoke(cli, [])
++    assert (result.exit_code, result.output) == (0, "text\n")

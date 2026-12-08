@@ -15,7 +15,7 @@ import httpx2
 from openai import AsyncOpenAI
 
 from agents import memory, session
-from agents.agent import Agent
+from agents.agent import Agent, _with_retry
 from agents.frontmatter import format_frontmatter, parse_frontmatter, read_frontmatter_header
 from agents.main import _ConsoleInput, _load_env_file, _resolve_api_config
 from agents.mcp_client import McpManager
@@ -248,6 +248,120 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(results["first"].ok)
         self.assertFalse(results["second"].ok)
         self.assertFalse((self.workspace / "draft.txt").exists())
+
+    async def test_folding_preserves_latest_tool_batch_and_unresolved_error(self):
+        body = "Original evidence\n" * 1500
+        recent = [f"recent-{index}" for index in range(5)]
+        for protocol in ("openai", "anthropic"):
+            with self.subTest(protocol=protocol):
+                agent = self.make_agent(protocol=protocol, quiet=True)
+                agent._append_message({"role": "user", "content": "Collect evidence."})
+                for names, ok in [(["retry"], False), (["retry"], True), (["missing"], False), (recent, True)]:
+                    suffix = "ok" if ok else "error"
+                    calls = [(f"{name}-{suffix}", "read_file", {"file_path": f"{name}.txt"}) for name in names]
+                    if agent.use_openai:
+                        agent._append_message({"role": "assistant", "content": None, "tool_calls": [
+                            {"id": call_id, "type": "function",
+                             "function": {"name": name, "arguments": json.dumps(arguments)}}
+                            for call_id, name, arguments in calls
+                        ]})
+                        finish_batch = agent._finish_openai_tool_batch
+                    else:
+                        agent._append_message({"role": "assistant", "content": [
+                            {"type": "tool_use", "id": call_id, "name": name, "input": arguments}
+                            for call_id, name, arguments in calls
+                        ]})
+                        finish_batch = agent._finish_anthropic_tool_batch
+                    results = {}
+                    with patch.object(agent, "_run_tool_call", return_value=ToolResult(body, ok=ok)):
+                        await agent._execute_tool_batch(calls, results)
+                    finish_batch(calls, results)
+
+                agent.last_input_token_count = agent.effective_window
+                agent._run_compression_pipeline()
+                before = agent._tool_batches()
+                self.assertNotIn(json.dumps(body), json.dumps(before[0][0]))
+                with (
+                    patch.object(agent, "_generate_folded_session_memory", side_effect=fallback_folded_memory),
+                    patch.object(agent, "_current_task", asyncio.current_task()),
+                ):
+                    self.assertTrue(await agent._compact_conversation())
+                remaining = agent._tool_batches()
+                self.assertEqual([ids for _, ids in remaining],
+                                 [{"missing-error"}, {f"{name}-ok" for name in recent}])
+                for batch, ids in remaining:
+                    self.assertEqual(json.dumps(batch).count(json.dumps(body)), len(ids))
+
+    async def test_mixed_compaction_batch_delivers_results_and_links_request_trace(self):
+        events = []
+        agent = self.make_agent(run_observer=events.append, quiet=True)
+        calls = [
+            {"id": "fold", "type": "function", "function": {"name": "compact_context", "arguments": "{}"}},
+            {"id": "read", "type": "function", "function": {"name": "read_file", "arguments": '{"file_path":"notes.txt"}'}},
+        ]
+        usage = {"prompt_tokens": 20, "completion_tokens": 4}
+        responses = [{**self.openai_response(calls), "usage": usage}, self.openai_response(content="Done.")]
+        with (
+            patch.object(agent, "_call_openai_stream", side_effect=responses),
+            patch.object(agent, "_run_tool_call", return_value=ToolResult("Note contents")) as run_tool,
+        ):
+            await agent.run_once("Read then compact.")
+        run_tool.assert_awaited_once_with("read_file", {"file_path": "notes.txt"})
+        self.assertEqual(len(agent._tool_batches()), 1)
+        self.assertEqual([message["tool_call_id"] for message in agent._openai_messages if message["role"] == "tool"],
+                         ["fold", "read"])
+        start, response, *tools = events[:4]
+        self.assertEqual((start["event"], response["event"]), ("model_request", "model_response"))
+        self.assertEqual(response["tokens"], {"input": 20, "output": 4})
+        self.assertEqual(response["stop_reason"], "tool_calls")
+        for event in [response, *tools]:
+            self.assertEqual(event["request_id"], start["request_id"])
+        self.assertEqual([(event["call_id"], event["ok"]) for event in tools], [("fold", False), ("read", True)])
+
+    async def test_terminal_result_completes_the_batch_without_an_extra_request(self):
+        calls = [("submit", "close_review"), ("other", "record_note")]
+        tools = [{"name": name, "description": name, "input_schema": {"type": "object"}} for _, name in calls]
+
+        async def close_review(arguments):
+            return ToolResult("Recorded", terminal=True)
+
+        async def record_note(arguments):
+            return ToolResult("Note")
+
+        for protocol in ("openai", "anthropic"):
+            with self.subTest(protocol=protocol):
+                agent = self.make_agent(protocol=protocol, quiet=True, custom_tools=tools,
+                                        tool_handlers={"close_review": close_review, "record_note": record_note})
+                if agent.use_openai:
+                    target = "_call_openai_stream"
+                    response = self.openai_response([{
+                        "id": call_id, "type": "function", "function": {"name": name, "arguments": "{}"},
+                    } for call_id, name in calls])
+                else:
+                    target = "_call_anthropic_stream"
+                    response = SimpleNamespace(
+                        usage=SimpleNamespace(input_tokens=10, output_tokens=4), stop_reason="tool_use",
+                        content=[SimpleNamespace(type="tool_use", id=call_id, name=name, input={})
+                                 for call_id, name in calls],
+                    )
+                with patch.object(agent, target, side_effect=[response]) as stream:
+                    await agent.run_once("Complete the review.")
+                stream.assert_awaited_once()
+                self.assertEqual(agent._turn_status, "completed")
+                self.assertEqual([ids for _, ids in agent._tool_batches()], [{"submit", "other"}])
+
+    async def test_connection_read_error_retries_only_before_user_visible_output(self):
+        events = []
+        request = AsyncMock(side_effect=[httpx2.ReadError("Disconnected"), "Recovered"])
+        with patch("agents.agent.asyncio.sleep", new_callable=AsyncMock):
+            self.assertEqual(await _with_retry(request, observer=events.append, show_retry=False), "Recovered")
+        self.assertEqual(request.await_count, 2)
+        self.assertEqual(events[0]["error"], "ReadError")
+
+        request = AsyncMock(side_effect=httpx2.ReadError("Disconnected"))
+        with self.assertRaises(httpx2.ReadError):
+            await _with_retry(request, can_retry=lambda: False, show_retry=False)
+        request.assert_awaited_once()
 
     async def test_interrupted_anthropic_batch_keeps_completed_results_paired(self):
         agent = self.make_agent(protocol="anthropic")

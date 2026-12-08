@@ -1,0 +1,24 @@
+diff --git a/test_bear_visible.py b/test_bear_visible.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_visible.py
+@@ -0,0 +1,19 @@
++from pathlib import Path
++import sys
++from types import ModuleType
++
++sys.path.insert(0, str(Path(__file__).parent / "src"))
++# The package build generates _version.py. The snapshots use the source tree.
++version = ModuleType("humanize._version")
++version.__version__ = "0+benchmark"
++sys.modules["humanize._version"] = version
++
++from humanize import fractional
++
++
++def test_round_to_next_integer():
++    assert fractional(1.99999997) == "2"
++
++
++def test_keep_mixed_number():
++    assert fractional(3.75) == "3 3/4"

@@ -44,12 +44,16 @@ def execute_skill(skill_name:str, args:object)-> dict | None:
     skill = get_skill_by_name(skill_name)
     if not skill:
         return None
+    return activate_skill(skill, args)
 
+
+def activate_skill(skill: SkillDefinition, args: object, *, project_root: Path | None = None) -> dict:
     record_skill_invocation(
         skill_name=skill.name,
         source=skill.source,
         context=skill.context,
         args=args,
+        project_root=project_root,
     )
 
     return {
@@ -94,6 +98,12 @@ def discover_skills() -> list[SkillDefinition]:
     _cached_scan_roots = roots
     return _cached_skills
 
+
+def discover_project_skills(project_root: Path) -> list[SkillDefinition]:
+    skills: dict[str, SkillDefinition] = {}
+    _load_skills_from_dir(project_root.resolve() / ".bear" / "skills", "project", skills)
+    return list(skills.values())
+
 def _load_skills_from_dir( base_dir: Path, source: str, skills:dict[str, SkillDefinition], overwrite: bool = True) -> None:
     # 只加载目录形式的 skill，不加载 .bear/skills/foo.md 这种单文件形式。
     if not base_dir.is_dir() or base_dir.resolve() != base_dir:
@@ -122,7 +132,7 @@ def _parse_skill_file(file_path: Path, source: str, skill_dir: str) -> SkillDefi
         meta = result.meta
 
         # name 没写时用目录名；user-invocable 默认 true；context 默认 inline。
-        name = meta.get("name") or file_path.parent.name or "unknown"
+        name = meta.get("name") or Path(skill_dir).name or "unknown"
         description = meta.get("description", "")
         when_to_use = meta.get("when_to_use") or meta.get("when-to-use")
         if not isinstance(name, str) or not isinstance(description, str) or (
@@ -161,6 +171,10 @@ def _parse_skill_file(file_path: Path, source: str, skill_dir: str) -> SkillDefi
     except (OSError, ValueError) as exc:
         logging.warning("Could not load Skill %s: %s", file_path.parent.name, exc)
         return None
+
+
+def load_skill_file(file_path: Path, *, skill_dir: Path | None = None) -> SkillDefinition | None:
+    return _parse_skill_file(file_path, "project", str(skill_dir or file_path.parent))
 
 
 def build_skill_descriptions() -> str:
@@ -269,6 +283,7 @@ def retrieve_relevant_skills(
     *,
     limit: int = 3,
     min_score: float = 0.08,
+    project_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     query_terms = _token_list(query)
     query_tokens = set(query_terms)
@@ -277,7 +292,8 @@ def retrieve_relevant_skills(
 
     docs: list[tuple[SkillDefinition, list[str]]] = []
     document_frequency: Counter[str] = Counter()
-    for skill in discover_skills():
+    skills = discover_skills() if project_root is None else discover_project_skills(project_root)
+    for skill in skills:
         meta_terms = _token_list("\n".join([skill.name, skill.description, skill.when_to_use or ""]))
         body_terms = _token_list(skill.prompt_template[:2500])
         terms = (meta_terms * 3) + body_terms
@@ -362,8 +378,9 @@ def evolve_skill(
     when_to_use: str = "",
     tags: list[str] | None = None,
     preserve_existing: bool = False,
+    project_root: Path | None = None,
 ) -> dict:
-    skill = get_skill_by_name(skill_name)
+    skill = get_skill_by_name(skill_name) if project_root is None else None
     result = evolve_skill_file(
         skill_name=skill_name,
         lesson=lesson,
@@ -375,6 +392,7 @@ def evolve_skill(
         when_to_use=when_to_use,
         tags=tags,
         preserve_existing=preserve_existing,
+        project_root=project_root,
     )
     if result.get("ok"):
         reset_skill_cache()
@@ -421,6 +439,7 @@ def record_online_provenance(
     retrieved_reference: dict[str, Any] | None = None,
     decision: dict[str, Any] | None = None,
     error: str = "",
+    project_root: Path | None = None,
 ) -> None:
     record_online_skill_provenance(
         action=action,
@@ -430,6 +449,7 @@ def record_online_provenance(
         retrieved_reference=retrieved_reference,
         decision=decision,
         error=error,
+        project_root=project_root,
     )
 
 

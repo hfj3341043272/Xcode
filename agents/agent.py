@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+from contextlib import contextmanager
 import json
 import logging
 import math
@@ -15,6 +17,7 @@ from typing import Callable, Awaitable, Any
 from urllib.parse import urlparse
 
 import anthropic
+import httpx2
 import openai
 
 from agents.mcp_client import McpManager
@@ -51,9 +54,16 @@ from agents.ui import print_info, print_divider, print_assistant_text, print_sub
 # 指数退避重试
 
 
+def _is_transport_failure(error: Exception) -> bool:
+    return isinstance(error, (
+        httpx2.NetworkError, httpx2.TimeoutException, httpx2.RemoteProtocolError,
+        anthropic.APIConnectionError, openai.APIConnectionError,
+    ))
+
+
 def _is_retryable(error: Exception) -> bool:
     status = getattr(error, "status_code", None) or getattr(error, "status", None)
-    if status in (429, 503, 529):
+    if status in (429, 503, 529) or _is_transport_failure(error):
         return True
     msg = str(error)
     if "overloaded" in msg or "ECONNRESET" in msg or "ETIMEDOUT" in msg:
@@ -80,7 +90,10 @@ def _sanitize_for_utf8(value: Any) -> Any:
     return value
 
 
-async def _with_retry(fn, max_retries: int = 3, *, can_retry: Callable[[], bool] | None = None):
+async def _with_retry(
+    fn, max_retries: int = 3, *, can_retry: Callable[[], bool] | None = None,
+    observer: Callable[[dict[str, Any]], None] | None = None, show_retry: bool = True,
+):
     for attempt in range(max_retries + 1):
         try:
             return await fn()
@@ -90,7 +103,10 @@ async def _with_retry(fn, max_retries: int = 3, *, can_retry: Callable[[], bool]
             delay = min(1000 * (2 ** attempt), 30000) / 1000 + (hash(str(time.time())) % 1000) / 1000
             status = getattr(error, "status_code", None) or getattr(error, "status", None)
             reason = f"HTTP {status}" if status else (getattr(error, "code", None) or "network error")
-            print_retry(attempt + 1, max_retries, reason)
+            if show_retry:
+                print_retry(attempt + 1, max_retries, reason)
+            if observer is not None:
+                observer({"event": "model_retry", "attempt": attempt + 1, "error": type(error).__name__, "delay": delay})
             await asyncio.sleep(delay)
 
 MODEL_CONTEXT = {
@@ -186,6 +202,10 @@ class Agent:
                  workspace: Path | None=None,
                  enable_skill_context: bool=True,
                  enable_online_evolution: bool=True,
+                 quiet: bool=False,
+                 tool_handlers: dict[str, Callable[[dict], Awaitable[ToolResult]]] | None=None,
+                 tool_path_guard: Callable[[str, Path], str | None] | None=None,
+                 run_observer: Callable[[dict[str, Any]], None] | None=None,
                  fold_observer: Callable[[dict[str, Any]], None] | None=None,):
         if not 0 < auto_compact_threshold < 1:
             raise ValueError("auto_compact_threshold must be between 0 and 1")
@@ -213,6 +233,8 @@ class Agent:
         self._forked_from_turn: str | None = None
         self._previous_workspace: Path | None = None
         self.is_sub_agent = is_sub_agent
+        self._quiet = quiet
+        self._show_console = not is_sub_agent and not quiet
         self._api_base = api_base
         self._anthropic_base_url = anthropic_base_url
         configured_base_url = api_base if self.use_openai else anthropic_base_url
@@ -227,6 +249,11 @@ class Agent:
         self.enable_skill_context = enable_skill_context
         self.enable_online_evolution = enable_online_evolution
         self.fold_observer = fold_observer
+        self._tool_handlers = dict(tool_handlers or {})
+        if self._tool_handlers.keys() & {tool["name"] for tool in tool_definitions}:
+            raise ValueError("Custom tool handlers must use names distinct from built-in tools.")
+        self._tool_path_guard = tool_path_guard
+        self._run_observer = run_observer
         available_tools = tool_definitions if custom_tools is None else custom_tools
         self.tools = [tool for tool in available_tools if enable_folding or tool["name"] != "compact_context"]
         self._activated_tools: set[str] = set()
@@ -261,6 +288,7 @@ class Agent:
         self._plan_file_path: str | None=None
         self._plan_approval_fn : Callable[[str], Awaitable[dict[str, Any]]] | None=None
         self._context_cleared : bool=False
+        self._active_stream_request: str | None = None
 
         #思考模式
         self._thinking_mode = self._resolve_thinking_mode()
@@ -293,6 +321,7 @@ class Agent:
         self._fold_last_time: float = 0.0
         self._fold_count: int = 0
         self._tool_error_streak: int = 0
+        self._unresolved_tool_results: dict[str, str] = {}
         self._same_tool_repeat_count: int = 0
         self._last_tool_name: str = ""
 
@@ -386,14 +415,18 @@ class Agent:
             async def _sq(system:str, user_message:str)->str:
                 if self._check_budget(include_turns=False)["exceeded"]:
                     raise RuntimeError("Token budget reached before the background request.")
-                resp = await client.messages.create(
-                    model=model, max_tokens=max(1, int(max_tokens)), system=system,
-                    messages=[{"role": "user", "content": user_message}],
-                    **thinking_params,
-                )
-                usage = getattr(resp, "usage", None)
-                self.side_input_tokens += int(getattr(usage, "input_tokens", 0) or 0)
-                self.side_output_tokens += int(getattr(usage, "output_tokens", 0) or 0)
+                with self._trace_model_request("side_query") as trace:
+                    resp = await client.messages.create(
+                        model=model, max_tokens=max(1, int(max_tokens)), system=system,
+                        messages=[{"role": "user", "content": user_message}],
+                        **thinking_params,
+                    )
+                    usage = getattr(resp, "usage", None)
+                    input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
+                    output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+                    trace.update(tokens={"input": input_tokens, "output": output_tokens}, stop_reason=getattr(resp, "stop_reason", None))
+                self.side_input_tokens += input_tokens
+                self.side_output_tokens += output_tokens
                 text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
                 if not text.strip():
                     block_types = [str(getattr(b, "type", "")) for b in getattr(resp, "content", [])]
@@ -412,18 +445,23 @@ class Agent:
             async def _sq_openai(system:str, user_message:str)->str:
                 if self._check_budget(include_turns=False)["exceeded"]:
                     raise RuntimeError("Token budget reached before the background request.")
-                resp = await client.chat.completions.create(
-                    model=model,
-                    max_tokens=max(1, int(max_tokens)),
-                    messages=[
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": user_message},
-                    ],
-                    **thinking_params,
-                )
-                usage = getattr(resp, "usage", None)
-                self.side_input_tokens += int(getattr(usage, "prompt_tokens", 0) or 0)
-                self.side_output_tokens += int(getattr(usage, "completion_tokens", 0) or 0)
+                with self._trace_model_request("side_query") as trace:
+                    resp = await client.chat.completions.create(
+                        model=model,
+                        max_tokens=max(1, int(max_tokens)),
+                        messages=[
+                            {"role": "system", "content": system},
+                            {"role": "user", "content": user_message},
+                        ],
+                        **thinking_params,
+                    )
+                    usage = getattr(resp, "usage", None)
+                    input_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+                    output_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+                    stop_reason = getattr(resp.choices[0], "finish_reason", None) if resp.choices else None
+                    trace.update(tokens={"input": input_tokens, "output": output_tokens}, stop_reason=stop_reason)
+                self.side_input_tokens += input_tokens
+                self.side_output_tokens += output_tokens
                 if not resp.choices:
                     logging.warning("side_query returned no OpenAI-compatible choices: model=%s", model)
                     return ""
@@ -521,7 +559,7 @@ class Agent:
         finally:
             self._current_task = None
             self._turn_output_buffer = None
-            if not self.is_sub_agent:
+            if self._show_console:
                 stop_spinner()
                 self._auto_save()
 
@@ -561,7 +599,7 @@ class Agent:
                 assistant_text=assistant_text,
                 retrieved_reference=self._last_retrieved_skill_reference,
             )
-        if not self.is_sub_agent:
+        if self._show_console:
             print_divider()
 
 
@@ -594,7 +632,7 @@ class Agent:
             self._turn_output_buffer.append(text)
         if self._output_buffer is not None:
             self._output_buffer.append(text)
-        else:
+        elif not self._quiet:
             print_assistant_text(text)
 
     def _build_fold_guidance_section(self) -> str:
@@ -883,6 +921,7 @@ class Agent:
         self._read_file_state.clear()
         self._activated_tools.clear()
         self._tool_error_streak = 0
+        self._unresolved_tool_results.clear()
         self._same_tool_repeat_count = 0
         self._last_tool_name = ""
         self._previous_workspace = None
@@ -992,6 +1031,11 @@ class Agent:
             self._folded_session_memories = _sanitize_for_utf8(data["foldedSessionMemories"])
             self._fold_count = len(self._folded_session_memories)
         context = data.get("contextState", {})
+        unresolved = context.get("unresolvedToolResults", {})
+        if isinstance(unresolved, dict):
+            self._unresolved_tool_results = {
+                key: value for key, value in unresolved.items() if isinstance(key, str) and isinstance(value, str)
+            }
         self._artifact_session_ids = {self.session_id} | {
             value for value in context.get("artifactSessions", [])
             if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{32}", value)
@@ -1174,13 +1218,15 @@ class Agent:
                 "workspace": str(self.workspace),
                 "previousWorkspace": str(self._previous_workspace) if self._previous_workspace else None,
                 "artifactSessions": sorted(self._artifact_session_ids),
+                "unresolvedToolResults": dict(self._unresolved_tool_results),
             },
         }
 
     #自动压缩
     async def _check_and_compact(self)->None:
         if self.enable_folding and not self._fold_limit_reached() and self.last_input_token_count > self.effective_window * self.auto_compact_threshold:
-            print_info("Context window filling up, compacting conversation...")
+            if not self._quiet:
+                print_info("Context window filling up, compacting conversation...")
             await self._compact_conversation(trigger="auto")
 
     async def _compact_conversation(self, *, trigger: str = "manual")->bool:
@@ -1190,7 +1236,7 @@ class Agent:
             compacted = await self._compact_openai(trigger=trigger)
         else:
             compacted = await self._compact_anthropic(trigger=trigger)
-        if compacted:
+        if compacted and not self._quiet:
             print_info("Conversation compacted.")
         return compacted
 
@@ -1209,7 +1255,9 @@ class Agent:
             return False
         self._notify_fold_observer(trigger, transcript, memory)
         self._record_fold_event()
-        self._anthropic_messages = [{"role": "user", "content": format_folded_memory(memory)}]
+        self._anthropic_messages = [
+            {"role": "user", "content": format_folded_memory(memory)}, *self._retained_tool_messages(),
+        ]
         self.last_input_token_count = 0
         self._refresh_runtime_system_prompt()
         return True
@@ -1229,6 +1277,7 @@ class Agent:
         self._openai_messages=[
             system_msg,
             {"role": "user", "content": format_folded_memory(memory)},
+            *self._retained_tool_messages(),
         ]
         self.last_input_token_count=0
         self._refresh_runtime_system_prompt()
@@ -1275,6 +1324,7 @@ class Agent:
                 "transcript": transcript,
                 "memory": memory,
                 "pre_fold_input_tokens": self.last_input_token_count,
+                "agent_session_id": self.session_id,
             })
         except Exception:
             logging.exception("fold observer failed")
@@ -1306,19 +1356,62 @@ class Agent:
         self._folded_session_memories.append(record)
         return True
 
+    def _tool_batches(self) -> list[tuple[list[dict], set[str]]]:
+        messages = self._openai_messages if self.use_openai else self._anthropic_messages
+        batches = []
+        for index, message in enumerate(messages):
+            if message.get("role") != "assistant":
+                continue
+            if self.use_openai:
+                calls = message.get("tool_calls") or []
+                ids = {call.get("id") for call in calls if isinstance(call, dict) and isinstance(call.get("id"), str)}
+                end = index + 1
+                while end < len(messages) and messages[end].get("role") == "tool":
+                    end += 1
+                result_ids = {result.get("tool_call_id") for result in messages[index + 1:end]}
+            else:
+                ids = self._anthropic_tool_use_ids(message)
+                end = min(index + 2, len(messages))
+                result_ids = self._anthropic_tool_result_ids(messages[index + 1] if end == index + 2 else None)
+            if ids and ids == result_ids:
+                batches.append((messages[index:end], ids))
+        return batches
+
+    def _protected_tool_ids(self, batches: list[tuple[list[dict], set[str]]], *, keep_latest: bool = True) -> set[str]:
+        # A complete batch includes calls and results. Its newest results may still be waiting for delivery.
+        protected = set(self._unresolved_tool_results.values())
+        if keep_latest and batches:
+            protected.update(batches[-1][1])
+        return protected
+
+    def _retained_tool_messages(self) -> list[dict]:
+        batches = self._tool_batches()
+        protected = self._protected_tool_ids(batches, keep_latest=self.is_processing)
+        return [message for batch, ids in batches if ids & protected for message in batch]
+
+    def _record_tool_result_state(self, call_id: str, name: str, arguments: object, ok: bool) -> None:
+        # A successful retry releases the earlier failure for the same operation.
+        operation = json.dumps([name, arguments], sort_keys=True, ensure_ascii=True)
+        key = hashlib.sha256(operation.encode("ascii")).hexdigest()
+        if ok:
+            self._unresolved_tool_results.pop(key, None)
+        else:
+            self._unresolved_tool_results[key] = call_id
+
     #多层级压缩流水线
     def _run_compression_pipeline(self)->None:
+        protected = self._protected_tool_ids(self._tool_batches())
         if self.use_openai:
-            self._budget_tool_results_openai()
-            self._snip_stale_results_openai()
-            self._microcompact_openai()
+            self._budget_tool_results_openai(protected)
+            self._snip_stale_results_openai(protected)
+            self._microcompact_openai(protected)
         else:
-            self._budget_tool_results_anthropic()
-            self._snip_stale_results_anthropic()
-            self._microcompact_anthropic()
+            self._budget_tool_results_anthropic(protected)
+            self._snip_stale_results_anthropic(protected)
+            self._microcompact_anthropic(protected)
 
     #第一层级压缩，预算压缩
-    def _budget_tool_results_anthropic(self)->None:
+    def _budget_tool_results_anthropic(self, protected: set[str])->None:
         #计算利用率：utilization = 已用Token / 有效窗口大小。
         utilization = self.last_input_token_count / self.effective_window if self.effective_window else 0
         #如果利用率低于 50%，说明空间还很充裕，直接返回，不做任何处理。
@@ -1335,13 +1428,15 @@ class Agent:
             if msg.get("role") != "user" or not isinstance(msg.get("content"), list):
                 continue
             for block in msg["content"]:
-                if isinstance(block, dict) and block.get("type") == "tool_result" and isinstance(block.get("content"), str) and len(block["content"]) > budget:
+                if (isinstance(block, dict) and block.get("type") == "tool_result"
+                        and block.get("tool_use_id") not in protected
+                        and isinstance(block.get("content"), str) and len(block["content"]) > budget):
                     #计算保留长度 (keep)：keep = (budget - 80) // 2 这里预留了约 80 个字符的空间给中间的提示语，剩下的长度平分给开头和结尾。
                     keep = (budget - 80) // 2
                     #重组新内容 = 开头部分 + 提示语 + 结尾部分
                     block["content"] = block["content"][:keep] + f"\n\n[... budgeted: {len(block['content']) - keep * 2} chars truncated ...]\n\n" + block["content"][-keep:]
 
-    def _budget_tool_results_openai(self)->None:
+    def _budget_tool_results_openai(self, protected: set[str])->None:
         #计算利用率：utilization = 已用Token / 有效窗口大小。
         utilization = self.last_input_token_count / self.effective_window if self.effective_window else 0
         #如果利用率低于 50%，说明空间还很充裕，直接返回，不做任何处理。
@@ -1352,13 +1447,14 @@ class Agent:
         budget = 15000 if utilization > 0.7 else 30000
 
         for msg in self._openai_messages:
-            if msg.get("role") == "tool" and isinstance(msg.get("content"), str) and len(msg["content"]) > budget:
+            if (msg.get("role") == "tool" and msg.get("tool_call_id") not in protected
+                    and isinstance(msg.get("content"), str) and len(msg["content"]) > budget):
                 keep = (budget - 80) // 2
                 msg["content"] = msg["content"][:keep] + f"\n\n[... budgeted: {len(msg['content']) - keep * 2} chars truncated ...]\n\n" + msg["content"][-keep:]
 
 
     #第二级策略：修剪过期的工具执行结果
-    def _snip_stale_results_anthropic(self) -> None:
+    def _snip_stale_results_anthropic(self, protected: set[str]) -> None:
         utilization = self.last_input_token_count / self.effective_window if self.effective_window else 0
         if utilization < SNIP_THRESHOLD:
             return
@@ -1396,9 +1492,11 @@ class Agent:
 
         for idx in to_snip:
             r = results[idx]
-            self._anthropic_messages[r["mindex"]]["content"][r["bindex"]]["content"] = SNIP_PLACEHOLDER
+            block = self._anthropic_messages[r["mindex"]]["content"][r["bindex"]]
+            if block.get("tool_use_id") not in protected:
+                block["content"] = SNIP_PLACEHOLDER
 
-    def _snip_stale_results_openai(self) -> None:
+    def _snip_stale_results_openai(self, protected: set[str]) -> None:
         utilization = self.last_input_token_count / self.effective_window if self.effective_window else 0
         if utilization < SNIP_THRESHOLD:
             return
@@ -1410,14 +1508,16 @@ class Agent:
             return
         snip_count = len(tool_msgs) - KEEP_RECENT_RESULTS
         for i in range(snip_count):
-            self._openai_messages[tool_msgs[i]]["content"] = SNIP_PLACEHOLDER
+            message = self._openai_messages[tool_msgs[i]]
+            if message.get("tool_call_id") not in protected:
+                message["content"] = SNIP_PLACEHOLDER
 
     #微压缩
 
     #基于“时间”的上下文瘦身策略，
     #如果已经很久没说话了，说明之前的工具执行结果你已经看完了，那就把它们清理掉，腾出空间
 
-    def _microcompact_anthropic(self) -> None:
+    def _microcompact_anthropic(self, protected: set[str]) -> None:
         if not self.last_api_call_time or (time.time() - self.last_api_call_time) < MICROCOMPACT_IDLE_S:
             return
 
@@ -1432,9 +1532,11 @@ class Agent:
         clear_count = len(all_results) - KEEP_RECENT_RESULTS
         for i in range(max(0, clear_count)):
             mi, bi = all_results[i]
-            self._anthropic_messages[mi]["content"][bi]["content"] = "[Old result cleared]"
+            block = self._anthropic_messages[mi]["content"][bi]
+            if block.get("tool_use_id") not in protected:
+                block["content"] = "[Old result cleared]"
 
-    def _microcompact_openai(self) -> None:
+    def _microcompact_openai(self, protected: set[str]) -> None:
         if not self.last_api_call_time or (time.time() - self.last_api_call_time) < MICROCOMPACT_IDLE_S:
             return
         tool_msgs = []
@@ -1443,7 +1545,9 @@ class Agent:
                 tool_msgs.append(i)
         clear_count = len(tool_msgs) - KEEP_RECENT_RESULTS
         for i in range(max(0, clear_count)):
-            self._openai_messages[tool_msgs[i]]["content"] = "[Old result cleared]"
+            message = self._openai_messages[tool_msgs[i]]
+            if message.get("tool_call_id") not in protected:
+                message["content"] = "[Old result cleared]"
 
     def _find_tool_use_by_id(self, tool_use_id: str) -> dict | None:
         for msg in self._anthropic_messages:
@@ -1514,7 +1618,11 @@ class Agent:
         )
         if permission["action"] == "deny":
             return ToolResult(f"Action denied: {permission['message']}", ok=False)
-        if not self.is_sub_agent:
+        approved_path = permission.get("path")
+        if self._tool_path_guard is not None and approved_path is not None:
+            if reason := self._tool_path_guard(name, approved_path):
+                return ToolResult(f"Action denied: {reason}", ok=False)
+        if self._show_console:
             print_tool_call(name, inp)
         if permission["action"] == "confirm":
             if not await self._confirm_dangerous(permission["message"]):
@@ -1531,7 +1639,7 @@ class Agent:
             result = await self._dispatch_tool_call(name, inp, permission.get("path"), read_roots)
         except Exception as exc:
             return ToolResult(f"Error executing {name}: {exc}", ok=False)
-        return ToolResult(self._persist_large_result(name, _safe_utf8_text(result.text)), result.ok)
+        return ToolResult(self._persist_large_result(name, _safe_utf8_text(result.text)), result.ok, result.terminal)
 
     async def _dispatch_tool_call(
         self, name: str, inp: dict, approved_path: Path | None, read_roots: tuple[Path, ...],
@@ -1557,6 +1665,8 @@ class Agent:
             ]
             self._activated_tools.update(tool["name"] for tool in matches)
             return ToolResult(json.dumps(get_active_tool_definitions(matches, self._activated_tools), ensure_ascii=False))
+        if handler := self._tool_handlers.get(name):
+            return await handler(inp)
         result = await execute_tool_result(
             name, inp, self._read_file_state, workspace=self.workspace, approved_path=approved_path,
             plan_file=Path(self._plan_file_path) if self._plan_file_path else None, read_roots=read_roots,
@@ -1693,6 +1803,7 @@ class Agent:
         self._fold_last_time = 0.0
         self._fold_count = 0
         self._tool_error_streak = 0
+        self._unresolved_tool_results.clear()
         self._same_tool_repeat_count = 0
         self._last_tool_name = ""
 
@@ -1731,8 +1842,11 @@ class Agent:
             fold_memory_mode=self.fold_memory_mode, auto_compact_threshold=self.auto_compact_threshold,
             enable_memory_prefetch=False, enable_mcp=False, persist_sessions=False,
             run_artifacts_dir=self._run_artifacts_dir, workspace=self.workspace, enable_online_evolution=False,
+            tool_path_guard=self._tool_path_guard, run_observer=self._run_observer, fold_observer=self.fold_observer,
+            quiet=self._quiet,
         )
-        print_sub_agent_start(kind, description)
+        if self._show_console:
+            print_sub_agent_start(kind, description)
         success = False
         try:
             result = await child.run_once(prompt)
@@ -1747,7 +1861,8 @@ class Agent:
             self.side_output_tokens += child.side_output_tokens
             self.current_turns += child.current_turns
             await child.aclose()
-            print_sub_agent_end(kind, description, success=success)
+            if self._show_console:
+                print_sub_agent_end(kind, description, success=success)
 
     async def _recall_memory_context(self, query: str) -> str:
         if self.is_sub_agent or not self.enable_memory_prefetch or self._check_budget(include_turns=False)["exceeded"]:
@@ -1781,19 +1896,47 @@ class Agent:
     def _start_model_request(self) -> bool:
         budget = self._check_budget(include_turns=False)
         if budget["exceeded"]:
-            if not self.is_sub_agent:
+            if self._show_console:
                 print_info(f"Budget exceeded: {budget['reason']}")
             return False
-        if not self.is_sub_agent:
+        if self._show_console:
             start_spinner("Waiting for reply")
         return True
 
+    @contextmanager
+    def _trace_model_request(self, kind: str):
+        if self._run_observer is None:
+            yield {}
+            return
+        started = time.monotonic()
+        trace = {"request_id": uuid.uuid4().hex, "agent_session_id": self.session_id, "kind": kind,
+                 "tool_batches": self.current_turns, "protocol": self.api_protocol}
+        self._run_observer({"event": "model_request", **trace})
+        try:
+            yield trace
+        except asyncio.CancelledError:
+            trace["status"] = "interrupted"
+            raise
+        except Exception as exc:
+            trace.update(status="failed", error=type(exc).__name__)
+            if isinstance(code := getattr(exc, "status_code", None), int):
+                trace["http_status"] = code
+            raise
+        else:
+            trace["status"] = "complete"
+        finally:
+            self._run_observer({"event": "model_response", "elapsed_seconds": round(time.monotonic() - started, 3), **trace})
+
+    def _observe_model_retry(self, event: dict) -> None:
+        if self._run_observer is not None:
+            self._run_observer({**event, "agent_session_id": self.session_id, "request_id": self._active_stream_request})
+
     async def _execute_tool_batch(
-        self, calls: list[tuple[str, str, object]], results: dict[str, ToolResult],
+        self, calls: list[tuple[str, str, object]], results: dict[str, ToolResult], *, request_id: str | None = None,
     ) -> bool:
         budget = self._check_budget()
         if budget["exceeded"]:
-            if not self.is_sub_agent:
+            if self._show_console:
                 print_info(f"Budget exceeded: {budget['reason']}")
             results.update(
                 (call_id, ToolResult(f"Tool execution skipped: {budget['reason']}", ok=False))
@@ -1805,14 +1948,24 @@ class Agent:
             if self._aborted or self._context_cleared:
                 break
             budget = self._check_budget(include_turns=False)
-            result = (
-                ToolResult(f"Tool execution skipped: {budget['reason']}", ok=False)
-                if budget["exceeded"] else await self._run_tool_call(name, arguments)
-            )
+            if budget["exceeded"]:
+                result = ToolResult(f"Tool execution skipped: {budget['reason']}", ok=False)
+            elif name == "compact_context" and len(calls) > 1:
+                result = ToolResult("Request compact_context separately after receiving this batch's results.", ok=False)
+            else:
+                result = await self._run_tool_call(name, arguments)
+                self._record_tool_result_state(call_id, name, arguments, result.ok)
             results[call_id] = result
-            if not self.is_sub_agent:
+            if self._run_observer is not None:
+                self._run_observer({"event": "tool_result", "agent_session_id": self.session_id,
+                                    "request_id": request_id, "call_id": call_id, "tool": name, "ok": result.ok,
+                                    "terminal": result.terminal})
+            if self._show_console:
                 print_tool_result(name, result.text, ok=result.ok)
             self._record_tool_outcome(name, result.ok)
+        if any(result.ok and result.terminal for result in results.values()):
+            self._turn_status = "completed"
+            return False
         return True
 
     async def _chat_anthropic(self, user_message: str, *, memory_query: str | None = None) -> None:
@@ -1826,9 +1979,14 @@ class Agent:
             if not self._start_model_request():
                 break
             try:
-                response = await self._call_anthropic_stream()
+                with self._trace_model_request("agent_loop") as trace:
+                    self._active_stream_request = trace.get("request_id")
+                    response = await self._call_anthropic_stream()
+                    trace.update(tokens={"input": response.usage.input_tokens, "output": response.usage.output_tokens},
+                                 stop_reason=getattr(response, "stop_reason", None))
             finally:
-                if not self.is_sub_agent:
+                self._active_stream_request = None
+                if self._show_console:
                     stop_spinner()
             self.last_api_call_time = time.time()
             self.total_input_tokens += response.usage.input_tokens
@@ -1843,7 +2001,7 @@ class Agent:
                 text_blocks = [block for block in content if block["type"] == "text"]
                 if text_blocks:
                     self._append_message({"role": "assistant", "content": text_blocks})
-                if not self.is_sub_agent:
+                if self._show_console:
                     print_info(f"Model stopped early: {stop_reason}.")
                 break
             if not content or (calls and not self._unique_tool_call_ids([call[0] for call in calls])):
@@ -1851,13 +2009,13 @@ class Agent:
             self._append_message({"role": "assistant", "content": content})
             if not calls:
                 self._turn_status = "completed"
-                if not self.is_sub_agent:
+                if self._show_console:
                     self.show_cost()
                 break
 
             results: dict[str, ToolResult] = {}
             try:
-                continue_tools = await self._execute_tool_batch(calls, results)
+                continue_tools = await self._execute_tool_batch(calls, results, request_id=trace.get("request_id"))
             finally:
                 self._finish_anthropic_tool_batch(calls, results)
             self._refresh_runtime_system_prompt()
@@ -1925,13 +2083,13 @@ class Agent:
                     delta = event.delta
                     if getattr(delta, "type", None) == "text_delta":
                         if not answer_started:
-                            if not self.is_sub_agent:
+                            if self._show_console:
                                 stop_spinner()
                             self._emit_text("\n")
                             answer_started = True
                         emitted_text = True
                         self._emit_text(delta.text)
-                    elif getattr(delta, "type", None) == "thinking_delta" and self.thinking and self._output_buffer is None:
+                    elif getattr(delta, "type", None) == "thinking_delta" and self.thinking and self._output_buffer is None and not self._quiet:
                         if not thinking_started:
                             stop_spinner()
                             print_assistant_text("\n  [thinking] ")
@@ -1940,7 +2098,8 @@ class Agent:
                         print_assistant_text(delta.thinking)
                 return await stream.get_final_message()
 
-        return await _with_retry(request, can_retry=lambda: not emitted_text)
+        return await _with_retry(request, can_retry=lambda: not emitted_text, observer=self._observe_model_retry,
+                                 show_retry=not self._quiet)
 
     async def _chat_openai(self, user_message: str, *, memory_query: str | None = None) -> None:
         self._openai_messages = self._normalize_openai_messages(self._openai_messages)
@@ -1953,9 +2112,16 @@ class Agent:
             if not self._start_model_request():
                 break
             try:
-                response = await self._call_openai_stream()
+                with self._trace_model_request("agent_loop") as trace:
+                    self._active_stream_request = trace.get("request_id")
+                    response = await self._call_openai_stream()
+                    usage = response.get("usage") or {}
+                    choices = response.get("choices") or []
+                    trace.update(tokens={"input": usage.get("prompt_tokens"), "output": usage.get("completion_tokens")},
+                                 stop_reason=choices[0].get("finish_reason") if choices else None)
             finally:
-                if not self.is_sub_agent:
+                self._active_stream_request = None
+                if self._show_console:
                     stop_spinner()
             self.last_api_call_time = time.time()
             if usage := response.get("usage"):
@@ -1972,7 +2138,7 @@ class Agent:
             if finish_reason in {"length", "content_filter"}:
                 if message.get("content"):
                     self._append_message({"role": "assistant", "content": message["content"]})
-                if not self.is_sub_agent:
+                if self._show_console:
                     print_info(f"Model stopped early: {finish_reason}.")
                 break
 
@@ -1989,13 +2155,13 @@ class Agent:
             self._append_message(message)
             if not calls:
                 self._turn_status = "completed"
-                if not self.is_sub_agent:
+                if self._show_console:
                     self.show_cost()
                 break
 
             results: dict[str, ToolResult] = {}
             try:
-                continue_tools = await self._execute_tool_batch(calls, results)
+                continue_tools = await self._execute_tool_batch(calls, results, request_id=trace.get("request_id"))
             finally:
                 self._finish_openai_tool_batch(calls, results)
             self._refresh_runtime_system_prompt()
@@ -2059,7 +2225,7 @@ class Agent:
                     if self._deepseek_api and self._thinking_mode != "disabled" and (
                         reasoning_delta := getattr(delta, "reasoning_content", None)
                     ):
-                        if self._output_buffer is None:
+                        if self._output_buffer is None and not self._quiet:
                             if not reasoning:
                                 stop_spinner()
                                 print_assistant_text("\n  [thinking] ")
@@ -2068,7 +2234,7 @@ class Agent:
                         reasoning.append(_safe_utf8_text(reasoning_delta))
                     if delta and delta.content:
                         if first_text:
-                            if not self.is_sub_agent:
+                            if self._show_console:
                                 stop_spinner()
                             self._emit_text("\n")
                             first_text = False
@@ -2102,7 +2268,8 @@ class Agent:
                 message["reasoning_content"] = "".join(reasoning)
             return {"choices": [{"message": message, "finish_reason": finish_reason}], "usage": usage}
 
-        return await _with_retry(_do, can_retry=lambda: not emitted_text)
+        return await _with_retry(_do, can_retry=lambda: not emitted_text, observer=self._observe_model_retry,
+                                 show_retry=not self._quiet)
 
     async def _confirm_dangerous(self, command: str) -> bool:
         print_confirmation(command)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 
@@ -18,6 +19,23 @@ class OnlineSkillCandidate:
     instructions: str = ""
     evidence: str = ""
     tags: list[str] = field(default_factory=list)
+
+
+def _additional_guidance(original: str, proposed: list[object]) -> str:
+    def rule_text(text: str) -> str:
+        return " ".join(re.sub(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)", "", text).split())
+
+    existing = {rule_text(line).rstrip(".。").casefold() for line in original.splitlines()}
+    rules = []
+    for item in proposed:
+        if not isinstance(item, str) or item.lstrip().startswith(("#", "```")):
+            continue
+        rule = rule_text(item)
+        key = rule.rstrip(".。").casefold()
+        if rule and key not in existing:
+            existing.add(key)
+            rules.append(f"- {rule}")
+    return "\n".join(rules)
 
 
 def _parse_json_object(text: str) -> dict[str, Any]:
@@ -130,17 +148,24 @@ async def maintain_online_skill_candidate(
     retrieved_reference: dict[str, Any] | None = None,
     confirm_write: ConfirmWrite | None = None,
     target: str = "project",
+    project_root: Path | None = None,
+    existing_skill: str | None = None,
 ) -> dict[str, Any]:
-    from .skills import create_skill, discover_skills, evolve_skill, retrieve_relevant_skills
+    from .skills import create_skill, discover_project_skills, discover_skills, evolve_skill, retrieve_relevant_skills
 
     if target not in {"project", "user"}:
         return {"ok": False, "action": "failed", "error": "Online Skill target must be project or user."}
-    skills = [skill for skill in discover_skills() if skill.source == target]
+    if project_root is not None and (target != "project" or not existing_skill):
+        return {"ok": False, "action": "failed", "error": "Scoped evolution requires an existing project Skill."}
+    available = discover_skills() if project_root is None else discover_project_skills(project_root)
+    skills = [skill for skill in available if skill.source == target and (not existing_skill or skill.name == existing_skill)]
     eligible_names = {skill.name for skill in skills}
+    if existing_skill and existing_skill not in eligible_names:
+        return {"ok": False, "action": "failed", "error": "The selected Skill is missing from this workspace."}
     normalized = _normalize_identity(candidate.name)
     exact_target = next((skill.name for skill in skills if normalized and _normalize_identity(skill.name) == normalized), "")
     similar_hits = [
-        item for item in retrieve_relevant_skills(_candidate_search_text(candidate), limit=8, min_score=0.03)
+        item for item in retrieve_relevant_skills(_candidate_search_text(candidate), limit=8, min_score=0.03, project_root=project_root)
         if item["name"] in eligible_names
     ]
     reference = retrieved_reference if (retrieved_reference or {}).get("name") in eligible_names else None
@@ -152,15 +177,18 @@ async def maintain_online_skill_candidate(
         "Schema:\n"
         "{\"action\":\"add|merge|discard\",\"target_skill\":\"existing name for merge\","
         "\"reason\":\"short reason\",\"merged_description\":\"optional\","
-        "\"merged_when_to_use\":\"optional\",\"merged_instructions\":\"optional full merged SKILL.md body\"}\n\n"
+        "\"merged_when_to_use\":\"optional\",\"additional_rules\":[\"new concrete instruction\"]}\n\n"
         "Rules:\n"
         "- Prefer merge over add when the same capability already exists.\n"
         "- Discard if the candidate duplicates an existing shared/project skill and adds no user-specific durable improvement.\n"
-        "- If merging, synthesize a complete merged instruction body, preserving useful existing guidance and adding only durable new guidance.\n"
+        "- For merge, list only new standalone rules that can guide a concrete check. The host retains the existing body.\n"
         "- Do not preserve one-off payload, secrets, transient project facts, URLs, exact dates, or assistant-only claims.\n"
     )
+    if existing_skill:
+        system += "- This task maintains only the selected Skill. Merge relevant new guidance into it and discard unrelated feedback.\n"
     payload = {
         "candidate": asdict(candidate),
+        "selected_skill": existing_skill,
         "exact_identity_target": exact_target,
         "retrieved_reference": reference,
         "similar_skills": similar_hits,
@@ -186,12 +214,22 @@ async def maintain_online_skill_candidate(
 
     if action == "discard":
         return {"ok": True, "action": "discard", "skill": "", "decision": decision}
-    if action == "add" and exact_target:
+    if action == "add" and (exact_target or existing_skill):
         return {"ok": True, "action": "discard", "skill": "", "decision": decision}
     if action == "merge" and target_skill not in eligible_names:
         return {"ok": False, "action": "merge_denied", "error": "The existing Skill is not in the selected scope."}
 
-    write_summary = f"online skill evolution ({target}): {action} {target_skill or candidate.name}\n{candidate.instructions[:600]}"
+    instructions = candidate.instructions
+    if action == "merge":
+        active = next(skill for skill in skills if skill.name == target_skill)
+        proposed = decision.get("additional_rules")
+        if not isinstance(proposed, list):
+            proposed = candidate.instructions.splitlines()
+        instructions = _additional_guidance(getattr(active, "prompt_template", "") or "", proposed)
+        if not instructions:
+            return {"ok": True, "action": "discard", "skill": "", "decision": decision}
+
+    write_summary = f"online skill evolution ({target}): {action} {target_skill or candidate.name}\n{instructions[:600]}"
     if confirm_write is None or not await confirm_write(write_summary):
         return {
             "ok": False,
@@ -207,11 +245,12 @@ async def maintain_online_skill_candidate(
             lesson=candidate.evidence or candidate.description,
             rationale=str(decision.get("reason") or "Online maintainer merge"),
             target=target,
-            instructions=str(decision.get("merged_instructions") or candidate.instructions),
+            instructions=instructions,
             description=str(decision.get("merged_description") or ""),
             when_to_use=str(decision.get("merged_when_to_use") or candidate.when_to_use),
             tags=candidate.tags,
             preserve_existing=True,
+            project_root=project_root,
         )
         return {"action": "merge", "candidate": asdict(candidate), "decision": decision, **result}
 
@@ -238,6 +277,8 @@ async def online_ingest(
     hint: str = "",
     confirm_write: ConfirmWrite | None = None,
     target: str = "project",
+    project_root: Path | None = None,
+    existing_skill: str | None = None,
 ) -> dict[str, Any]:
     from .skills import record_online_provenance
 
@@ -255,6 +296,7 @@ async def online_ingest(
             result=result,
             retrieved_reference=retrieved_reference,
             error=str(exc),
+            project_root=project_root,
         )
         return result
 
@@ -264,6 +306,7 @@ async def online_ingest(
             action="none",
             result=result,
             retrieved_reference=retrieved_reference,
+            project_root=project_root,
         )
         return result
 
@@ -274,6 +317,8 @@ async def online_ingest(
             retrieved_reference=retrieved_reference,
             confirm_write=confirm_write,
             target=target,
+            project_root=project_root,
+            existing_skill=existing_skill,
         )
     except Exception as exc:
         result = {"ok": False, "action": "failed", "skill": candidate.name, "error": str(exc)}
@@ -286,6 +331,7 @@ async def online_ingest(
         retrieved_reference=retrieved_reference,
         decision=result.get("decision") if isinstance(result.get("decision"), dict) else None,
         error="" if result.get("ok") else str(result.get("error") or ""),
+        project_root=project_root,
     )
     return result
 

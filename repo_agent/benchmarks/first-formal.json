@@ -1,0 +1,158 @@
+{
+  "name": "click-humanize-formal-01",
+  "kind": "formal",
+  "reviews": [
+    {
+      "id": "click-stdin-iterator",
+      "repo": "../../.task_outputs/repo-agent/upstream-click",
+      "base": "cfa6f4ad3e0078db43f866246b483544afa33ed3",
+      "head": "262bdf02288daf9a37b9e815b44acafd62b5c6fe",
+      "source": "https://github.com/pallets/click/issues/2939",
+      "expected": [
+        {
+          "path": "src/click/testing.py",
+          "start_line": 119,
+          "end_line": 125,
+          "side": "new",
+          "any_terms": [
+            "EOFError",
+            "StopIteration",
+            "iterator protocol",
+            "迭代协议",
+            "文件末尾"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "humanize-intword-carry",
+      "repo": "../../.task_outputs/repo-agent/upstream-humanize",
+      "base": "50a413af6b3d3e052f1f631728ecae2267df6523",
+      "head": "38c99686b9c9e211a3e27c5e1ad99bfdc8e82f04",
+      "source": "https://github.com/python-humanize/humanize/pull/346",
+      "expected": [
+        {
+          "path": "src/humanize/number.py",
+          "start_line": 254,
+          "end_line": 260,
+          "side": "new",
+          "any_terms": [
+            "floating",
+            "precision",
+            "rounding",
+            "septillion",
+            "精度",
+            "浮点",
+            "进位"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "click-choice-metavar",
+      "repo": "../../.task_outputs/repo-agent/upstream-click",
+      "base": "d9ff13369ac78d9acff693faa79f26badd566ab3",
+      "head": "09195f6a92972c4e1bbb5493686456e6ba624520",
+      "source": "https://github.com/pallets/click/pull/3578",
+      "expected": []
+    },
+    {
+      "id": "humanize-metric-carry",
+      "repo": "../../.task_outputs/repo-agent/upstream-humanize",
+      "base": "984526c02448110a8392dde3f5e26096dfd7c729",
+      "head": "e46732ed235019682b7bfc6c44443e247b332e95",
+      "source": "https://github.com/python-humanize/humanize/pull/359",
+      "expected": []
+    }
+  ],
+  "fixes": [
+    {
+      "id": "humanize-intcomma",
+      "repo": "../../.task_outputs/repo-agent/upstream-humanize",
+      "commit": "14965a74953eb5119859975e7c452a04b481cdae",
+      "reference_fix": "984526c02448110a8392dde3f5e26096dfd7c729",
+      "source": "https://github.com/python-humanize/humanize/pull/392",
+      "issue": "intcomma() should group arbitrarily large Python integers into thousands without losing digits or raising OverflowError, while retaining the existing formatting for ordinary numbers and decimals.",
+      "fail_to_pass": [
+        "test_bear_visible.py::test_arbitrary_precision_integer"
+      ],
+      "pass_to_pass": [
+        "test_bear_visible.py::test_group_existing_integer"
+      ],
+      "visible_test_patch": "humanize-intcomma-visible.patch",
+      "grade_fail_to_pass": [
+        "test_bear_grading.py::test_signed_arbitrary_precision_integer"
+      ],
+      "grade_pass_to_pass": [
+        "test_bear_grading.py::test_keep_decimal_digits"
+      ],
+      "test_patch": "humanize-intcomma-grading.patch"
+    },
+    {
+      "id": "humanize-fractional",
+      "repo": "../../.task_outputs/repo-agent/upstream-humanize",
+      "commit": "e1a5c7c9efe9f82edc89a2df8c2b599516a87dcb",
+      "reference_fix": "08cf2c3026cfd7c553e397e1d91ea069eb2a4978",
+      "source": "https://github.com/python-humanize/humanize/pull/354",
+      "issue": "When fractional() approximates the input as a whole number, render that integer without a denominator. Preserve the existing representation for genuine fractions and mixed numbers.",
+      "fail_to_pass": [
+        "test_bear_visible.py::test_round_to_next_integer"
+      ],
+      "pass_to_pass": [
+        "test_bear_visible.py::test_keep_mixed_number"
+      ],
+      "visible_test_patch": "humanize-fractional-visible.patch",
+      "grade_fail_to_pass": [
+        "test_bear_grading.py::test_round_negative_to_whole"
+      ],
+      "grade_pass_to_pass": [
+        "test_bear_grading.py::test_keep_negative_proper_fraction"
+      ],
+      "test_patch": "humanize-fractional-grading.patch"
+    },
+    {
+      "id": "click-optional-value",
+      "repo": "../../.task_outputs/repo-agent/upstream-click",
+      "commit": "7f7bbe4569ea68e8dabee232eade069ef3310aea",
+      "reference_fix": "ebcd548d50662bc8fa4f8b9ec7fe13cb8310bfaa",
+      "source": "https://github.com/pallets/click/issues/3084",
+      "issue": "A typed option with is_flag=False, a default, and a flag_value should use the default when omitted, the flag_value when given with no value, and the converted value when given with a value.",
+      "fail_to_pass": [
+        "test_bear_visible.py::test_use_fallback_when_value_is_omitted"
+      ],
+      "pass_to_pass": [
+        "test_bear_visible.py::test_use_default_when_option_is_omitted"
+      ],
+      "visible_test_patch": "click-optional-value-visible.patch",
+      "grade_fail_to_pass": [
+        "test_bear_grading.py::test_apply_fallback_before_another_option"
+      ],
+      "grade_pass_to_pass": [
+        "test_bear_grading.py::test_keep_explicit_numeric_value"
+      ],
+      "test_patch": "click-optional-value-grading.patch"
+    },
+    {
+      "id": "click-boolean-default",
+      "repo": "../../.task_outputs/repo-agent/upstream-click",
+      "commit": "60cad4ad6583bf885c62d6f4597f3555d1ee1a0f",
+      "reference_fix": "8c95c73bd5ef89eac638f85f1904a104ba4b1a32",
+      "source": "https://github.com/pallets/click/issues/3111",
+      "issue": "For a Boolean flag with default=True and flag_value=False, leaving the flag off the command line should yield True. Passing it should still set False.",
+      "fail_to_pass": [
+        "test_bear_visible.py::test_default_keeps_saving_enabled"
+      ],
+      "pass_to_pass": [
+        "test_bear_visible.py::test_explicit_option_disables_saving"
+      ],
+      "visible_test_patch": "click-boolean-default-visible.patch",
+      "grade_fail_to_pass": [
+        "test_bear_grading.py::test_unrelated_options_leave_default_true"
+      ],
+      "grade_pass_to_pass": [
+        "test_bear_grading.py::test_explicit_false_with_another_option"
+      ],
+      "test_patch": "click-boolean-default-grading.patch"
+    }
+  ]
+}

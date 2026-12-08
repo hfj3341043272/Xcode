@@ -1,0 +1,42 @@
+diff --git a/tests/test_bear_visible.py b/tests/test_bear_visible.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_bear_visible.py
+@@ -0,0 +1,37 @@
++import pytest
++
++from more_itertools import all_unique, extract
++
++
++class InputProblem(ValueError):
++    pass
++
++
++class ConstantKey:
++    def __bool__(self):
++        return False
++
++    def __call__(self, value):
++        return 0
++
++
++def test_propagates_input_problem():
++    def source():
++        yield "ok"
++        raise InputProblem("item unavailable")
++
++    with pytest.raises(InputProblem, match="item unavailable"):
++        list(extract(source(), [1], monotonic=True))
++
++
++def test_monotonic_extract_returns_values():
++    assert list(extract(["a", "b", "c"], [0, 2], monotonic=True)) == ["a", "c"]
++
++
++def test_applies_a_falsey_callable():
++    assert not all_unique(["a", "b"], key=ConstantKey())
++
++
++def test_detects_duplicate_values():
++    assert all_unique(["a", "b"])
++    assert not all_unique(["a", "a"])

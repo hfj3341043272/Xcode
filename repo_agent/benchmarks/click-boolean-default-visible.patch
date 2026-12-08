@@ -1,0 +1,29 @@
+diff --git a/test_bear_visible.py b/test_bear_visible.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_visible.py
+@@ -0,0 +1,24 @@
++from pathlib import Path
++import sys
++
++sys.path.insert(0, str(Path(__file__).parent / "src"))
++import click
++from click.testing import CliRunner
++
++
++@click.command()
++@click.option(
++    "--no-save", "save", type=bool, is_flag=True, default=True, flag_value=False
++)
++def cli(save):
++    click.echo("saved" if save else "skipped")
++
++
++def test_default_keeps_saving_enabled():
++    result = CliRunner().invoke(cli, [])
++    assert (result.exit_code, result.output) == (0, "saved\n")
++
++
++def test_explicit_option_disables_saving():
++    result = CliRunner().invoke(cli, ["--no-save"])
++    assert (result.exit_code, result.output) == (0, "skipped\n")

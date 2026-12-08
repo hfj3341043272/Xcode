@@ -19,8 +19,8 @@ SKILL_USAGE_STATS = "skill_usage_stats.json"
 HISTORY_DIR = "history"
 
 
-def get_evolution_dir() -> Path:
-    workspace = Path.cwd().resolve()
+def get_evolution_dir(project_root: Path | None = None) -> Path:
+    workspace = (project_root or Path.cwd()).resolve()
     directory = workspace / ".bear" / "skill-evolution"
     if directory.resolve() != directory:
         raise PermissionError("Skill state needs a regular directory inside the workspace.")
@@ -97,6 +97,7 @@ def record_skill_invocation(
     source: str,
     context: str,
     args: object = "",
+    project_root: Path | None = None,
 ) -> None:
     row = {
         "event": "invoke",
@@ -106,7 +107,7 @@ def record_skill_invocation(
         "context": context,
         "args_preview": _preview(args),
     }
-    _append_jsonl(get_evolution_dir() / USAGE_LOG, row)
+    _append_jsonl(get_evolution_dir(project_root) / USAGE_LOG, row)
 
 
 def record_skill_feedback(
@@ -134,6 +135,7 @@ def record_online_skill_provenance(
     retrieved_reference: dict[str, Any] | None = None,
     decision: dict[str, Any] | None = None,
     error: str = "",
+    project_root: Path | None = None,
 ) -> None:
     row = {
         "event": "online_ingest",
@@ -147,15 +149,15 @@ def record_online_skill_provenance(
         "decision": decision or {},
         "error": _preview(error, 1200),
     }
-    _append_jsonl(get_evolution_dir() / ONLINE_PROVENANCE_LOG, row)
-    _update_online_provenance_index(row)
+    root = get_evolution_dir(project_root)
+    _append_jsonl(root / ONLINE_PROVENANCE_LOG, row)
+    _update_online_provenance_index(row, root=root)
 
 
-def _update_online_provenance_index(row: dict[str, Any]) -> None:
+def _update_online_provenance_index(row: dict[str, Any], *, root: Path) -> None:
     skill = str(row.get("skill") or "").strip()
     if not skill:
         return
-    root = get_evolution_dir()
     path = root / ONLINE_PROVENANCE_INDEX
     index = _read_json(path, {})
     item = index.setdefault(
@@ -233,8 +235,14 @@ def _find_skill_file_by_name(base_dir: Path, skill_name: str) -> Path | None:
     return None
 
 
-def resolve_skill_file(skill_name: str, *, target: str = "active", active_dir: str = "") -> Path | None:
+def resolve_skill_file(
+    skill_name: str, *, target: str = "active", active_dir: str = "", project_root: Path | None = None,
+) -> Path | None:
     target = (target or "active").strip().lower()
+    if project_root is not None:
+        if target != "project":
+            raise ValueError("An explicit Skill workspace expects the project target.")
+        return _find_skill_file_by_name(project_root.resolve() / ".bear" / "skills", skill_name)
     if target == "active" and active_dir:
         active = Path(active_dir)
         roots = {_skills_root("project"), _skills_root("user")}
@@ -396,6 +404,16 @@ def _append_evolution_note(body: str, lesson: str, rationale: str = "") -> str:
     return body + "\n\n" + marker + "\n\n" + bullet + "\n"
 
 
+def _append_merge_guidance(body: str, guidance: str) -> str:
+    notes_marker = "\n## Evolution Notes\n"
+    current, heading, notes = body.partition(notes_marker)
+    rules_marker = "\n## Additional guidance from merge\n"
+    _, rules_heading, rules = current.rpartition(rules_marker)
+    continue_list = rules_heading and not re.search(r"^#{1,2}\s", rules, re.MULTILINE)
+    separator = "\n" if continue_list else "\n" + rules_marker + "\n"
+    return current.rstrip() + separator + guidance.strip() + ("\n" + heading + notes if heading else "")
+
+
 def evolve_skill_file(
     *,
     skill_name: str,
@@ -409,8 +427,9 @@ def evolve_skill_file(
     when_to_use: str = "",
     tags: list[str] | None = None,
     preserve_existing: bool = False,
+    project_root: Path | None = None,
 ) -> dict[str, Any]:
-    skill_file = resolve_skill_file(skill_name, target=target, active_dir=active_dir)
+    skill_file = resolve_skill_file(skill_name, target=target, active_dir=active_dir, project_root=project_root)
     if not skill_file:
         return {"ok": False, "error": f"Skill not found: {skill_name}"}
 
@@ -433,7 +452,8 @@ def evolve_skill_file(
         "rationale": _preview(rationale, 1200),
         "content": raw,
     }
-    history_path = get_evolution_dir() / HISTORY_DIR / f"{_safe_skill_slug(str(resolved_name))}.jsonl"
+    evolution_root = get_evolution_dir(project_root)
+    history_path = evolution_root / HISTORY_DIR / f"{_safe_skill_slug(str(resolved_name))}.jsonl"
 
     meta["name"] = resolved_name
     meta["version"] = _bump_patch(meta.get("version"))
@@ -457,10 +477,10 @@ def evolve_skill_file(
         if merged_tags:
             meta["tags"] = merged_tags[:12]
 
-    if instructions.strip():
+    if instructions.strip() and preserve_existing and parsed.body.strip():
+        new_body = _append_evolution_note(_append_merge_guidance(parsed.body, instructions), lesson, rationale)
+    elif instructions.strip():
         new_body = _skill_body(instructions.strip())
-        if preserve_existing and parsed.body.strip() and parsed.body.strip() not in new_body:
-            new_body = parsed.body.rstrip() + "\n\n## Additional guidance from merge\n\n" + new_body.lstrip()
         note = _append_evolution_note("", lesson, rationale).strip()
         if note:
             new_body = new_body.rstrip() + "\n\n" + note + "\n"
@@ -489,7 +509,7 @@ def evolve_skill_file(
         "rationale": _preview(rationale, 1200),
         "history": str(history_path),
     }
-    _append_jsonl(get_evolution_dir() / USAGE_LOG, event)
+    _append_jsonl(evolution_root / USAGE_LOG, event)
     return {"ok": True, **event}
 
 

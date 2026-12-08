@@ -226,6 +226,7 @@ tool_definitions: list[ToolDef] = [
 class ToolResult:
     text: str
     ok: bool = True
+    terminal: bool = False
 
 
 MAX_FILE_BYTES = 8 * 1024 * 1024

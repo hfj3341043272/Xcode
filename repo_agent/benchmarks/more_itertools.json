@@ -1,0 +1,52 @@
+{
+  "name": "more-itertools public pilot",
+  "kind": "development",
+  "reviews": [
+    {
+      "id": "extract-monotonic-review",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "base": "68a4c96b547378831f4ddffc6a5d1675715422cd",
+      "head": "2af32e1202bd5f47563116cbceea4e6b36814afd",
+      "source": "https://github.com/more-itertools/more-itertools/issues/1273",
+      "focus": "Behavior changes and iterator contracts",
+      "expected": [{"path": "more_itertools/more.py", "start_line": 5261, "end_line": 5265, "any_terms": ["ValueError", "exception", "异常"]}]
+    },
+    {
+      "id": "all-unique-review-control",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "base": "0fcdde9cce8bfdc3ba5e84711a990a32b74564a4",
+      "head": "c0ede7fcd50340170bc7f428b7b658f6e767a34c",
+      "source": "https://github.com/more-itertools/more-itertools/pull/1311",
+      "focus": "Behavior changes and iterator contracts",
+      "expected": []
+    }
+  ],
+  "fixes": [
+    {
+      "id": "preserve-iterator-exception",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "commit": "9ed3dbb0ae527230cd156d91d0af305478558fba",
+      "source": "https://github.com/more-itertools/more-itertools/issues/1273",
+      "issue": "While extracting from a source with monotonic=True, propagate a ValueError subclass raised by advancing the source, preserving its type, message, and instance. Preserve invalid index and repeated index behavior.",
+      "visible_test_patch": "visible.patch",
+      "fail_to_pass": ["tests/test_bear_visible.py::test_propagates_input_problem"],
+      "pass_to_pass": ["tests/test_bear_visible.py::test_monotonic_extract_returns_values"],
+      "test_patch": "grading.patch",
+      "grade_fail_to_pass": ["tests/test_bear_grading.py::test_preserves_original_exception_instance"],
+      "grade_pass_to_pass": ["tests/test_bear_grading.py::test_repeated_indices_and_invalid_index"]
+    },
+    {
+      "id": "honor-falsey-callable-key",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "commit": "0fcdde9cce8bfdc3ba5e84711a990a32b74564a4",
+      "source": "https://github.com/more-itertools/more-itertools/pull/1311",
+      "issue": "all_unique ignores a callable key if it has false truth value. Use the supplied callable even if it is falsey; maintain existing key=None and normal callable behavior.",
+      "visible_test_patch": "visible.patch",
+      "fail_to_pass": ["tests/test_bear_visible.py::test_applies_a_falsey_callable"],
+      "pass_to_pass": ["tests/test_bear_visible.py::test_detects_duplicate_values"],
+      "test_patch": "grading.patch",
+      "grade_fail_to_pass": ["tests/test_bear_grading.py::test_honors_callable_with_zero_length"],
+      "grade_pass_to_pass": ["tests/test_bear_grading.py::test_normal_key_behavior"]
+    }
+  ]
+}
