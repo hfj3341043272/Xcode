@@ -323,6 +323,79 @@ agents/skill_evolution.py
 .bear/skill-evolution/history/
 ```
 
+## 仓库代码审查与缺陷修复
+
+`repo_agent` 使用当前 BearCode 的 `.env` 模型配置。Review 比较两个 Git 版本，激活固定版本的 `code_review` Skill，读取改动和相关调用方，在独立快照中输出 `review.json` 和 `review.md`。diff 显示新增和删除行对应的 Git 行号。无效发现会得到定位反馈，已通过校验的条目可保存在部分报告里。Review 为提交和纠错预留轮次，报告通过后结束模型循环。主 Agent 可以调用只读 Explore 子 Agent。
+
+Review 和 Fix 复用底座的上下文折叠。执行期间保留最近一次完整工具批次和仍未解决的工具错误。每次模型请求、响应与工具调用可在 `trace.jsonl` 中通过 `request_id` 对应查询，响应记录耗时、Token 用量与停止原因。
+
+```powershell
+.\.venv\Scripts\python.exe -m repo_agent review --repo . --base HEAD~1 --head HEAD
+```
+
+Fix 可以接收独立的 Issue，也可以用 `--review <review.json> --finding R001` 接续评审。每个测试参数填一个 pytest 节点 ID。模型从可见测试和基线失败日志开始定位，任务为修改和验证预留工具轮次。导出的 `patch.diff` 在干净副本中复测。
+
+```powershell
+.\.venv\Scripts\python.exe -m repo_agent fix --repo 'D:\Projects\demo' --commit HEAD --issue '恢复旧命令的兼容性' --fail-to-pass 'tests/test_cli.py::test_old_command' --pass-to-pass 'tests/test_cli.py::test_new_command' --image bear-pytest
+```
+
+上面的 `bear-pytest` 镜像可以用 `docker build -f repo_agent/Dockerfile.pytest -t bear-pytest repo_agent` 构建。项目有额外依赖时，使用预装这些依赖的本地测试镜像。你也可以对自己信任的项目使用 `--local-tests`，让当前 Python 环境执行 pytest。
+
+### 跑一组可以复核的练习
+
+在 Windows PowerShell 里运行。`demo` 会创建一个练习 Git 仓库，包含旧 `exit` 失效的改动、保留兼容性的对照和一条待修缺陷。
+
+```powershell
+uv pip install --python .\.venv\Scripts\python.exe pytest
+$cases = .\.venv\Scripts\python.exe -m repo_agent demo
+.\.venv\Scripts\python.exe -m repo_agent eval --cases $cases --local-tests
+```
+
+结果保存在 `.task_outputs/repo-agent/`。在 `evaluation.json` 查看每题报告和 Precision、Recall、修复通过数。修复评测还会单独添加验收测试，检查旧命令恢复、`/quit` 仍可用。`manifest.json` 和测试补丁副本记录当次使用的 Git 提交和评测输入。评审自动计分按预标注的路径、行号区间和可选关键词一对一匹配，有争议的发现可以对照 `review.json` 复核。
+
+另有一组基于 `more-itertools` 公开缺陷和 PR 的试点评测。Docker 镜像准备好后，使用以下命令拉取案例仓库并运行已固定的提交。
+
+```powershell
+git clone --no-checkout https://github.com/more-itertools/more-itertools.git .task_outputs/repo-agent/upstream-more-itertools
+.\.venv\Scripts\python.exe -m repo_agent eval --cases repo_agent/benchmarks/more_itertools.json --image bear-pytest
+```
+
+### 跑第一批真实仓库对照
+
+`repo_agent/benchmarks/first-formal.json` 固定 Click、humanize 的 Git 提交和公开 Issue 或 PR。四项 Review 中有两个已知回归样本和两个对照样本，分别对照关闭 Skill、基线 Skill 和演化版 Skill。四项 Fix 各跑一次，共 16 次模型任务。验收测试在 Docker 中复测补丁，留出测试只在评分时使用。
+
+```powershell
+git clone --no-checkout https://github.com/pallets/click.git .task_outputs/repo-agent/upstream-click
+git clone --no-checkout https://github.com/python-humanize/humanize.git .task_outputs/repo-agent/upstream-humanize
+.\.venv\Scripts\python.exe -m repo_agent eval --cases repo_agent/benchmarks/first-formal.json --image bear-pytest --validate-only
+```
+
+`--validate-only` 无需 API Key。它校验 Review 的差异和标注位置，检查 Fix 的原始提交是否复现故障、参考补丁是否能通过可见和留出测试，结果写入 `validation.json`。正式对照可以使用复测时固定的[演化版清单](repo_agent/benchmarks/evolved-review-skill.md)。该版本来自独立开发样本的反馈。
+
+```powershell
+.\.venv\Scripts\python.exe -m repo_agent eval --cases repo_agent/benchmarks/first-formal.json --image bear-pytest --evolved-skill repo_agent/benchmarks/evolved-review-skill.md
+```
+
+2026 年 12 月 8 日使用 DeepSeek Flash，在同一组冻结提交与测试上，优化前后各运行 16 次。两项已知回归分别在三组 Review 配置中计分。
+
+| 指标 | 优化前 | 优化后 |
+| --- | ---: | ---: |
+| 完整 Review 报告 | 10/12 | 12/12 |
+| 已标注回归命中 | 2/6 | 6/6 |
+| Fix 通过 Docker 留出验收 | 2/4 | 4/4 |
+
+评测中断后，可用已输出的评测目录继续。新结果使用已保存的模型配置、提交、清单和测试。已记录的判分会复用，服务错误和未执行的任务会继续跑。
+
+```powershell
+.\.venv\Scripts\python.exe -m repo_agent resume .task_outputs/repo-agent/你的评测目录
+```
+
+### 把评审反馈沉淀成规则
+
+`feedback --review <review.json> --note <实际反馈>` 调用 BearCode 的在线 Skill 自进化链路。可以用 `--finding R001` 关联一条发现。模型先提取可复用规则，合并时仅提供新增条目，程序保留原正文并过滤重复规则。候选写入独立草稿目录，包含 `candidate-skill.md`、`skill.diff` 和来源记录。已有明确规则时，可用 `--rule` 直接生成候选。
+
+评测可用 `--evolved-skill <candidate-skill.md>` 加入第三组对照。维护者审核后，可用 `publish --candidate <候选目录> --skill <目标SKILL.md>` 发布。程序会核对原有内容的哈希，下次 Review 就能加载新版本。
+
 ## 更多文档
 
 - [从0到1学习了解项目](wiki/从0到1学习了解项目.md)

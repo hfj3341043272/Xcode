@@ -1,0 +1,47 @@
+diff --git a/tests/test_bear_grading.py b/tests/test_bear_grading.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_bear_grading.py
+@@ -0,0 +1,42 @@
++import pytest
++
++from more_itertools import all_unique, extract
++
++
++class InvalidRecord(ValueError):
++    pass
++
++
++class FalseyNormalizer:
++    def __len__(self):
++        return 0
++
++    def __call__(self, value):
++        return value.casefold()
++
++
++def test_preserves_original_exception_instance():
++    failure = InvalidRecord("third value")
++
++    def source():
++        yield 10
++        yield 20
++        raise failure
++
++    with pytest.raises(InvalidRecord) as context:
++        list(extract(source(), [0, 2], monotonic=True))
++    assert context.value is failure
++
++
++def test_repeated_indices_and_invalid_index():
++    assert list(extract([10, 20], [0, 0, 1], monotonic=True)) == [10, 10, 20]
++    with pytest.raises(ValueError):
++        list(extract([10, 20], [-1], monotonic=True))
++
++
++def test_honors_callable_with_zero_length():
++    assert not all_unique(["One", "ONE"], key=FalseyNormalizer())
++
++
++def test_normal_key_behavior():
++    assert not all_unique([1, -1], key=abs)

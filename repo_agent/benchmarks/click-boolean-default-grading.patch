@@ -1,0 +1,28 @@
+diff --git a/test_bear_grading.py b/test_bear_grading.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_grading.py
+@@ -0,0 +1,23 @@
++from pathlib import Path
++import sys
++
++sys.path.insert(0, str(Path(__file__).parent / "src"))
++import click
++from click.testing import CliRunner
++
++
++@click.command()
++@click.option("--silent", "loud", type=bool, is_flag=True, default=True, flag_value=False)
++@click.option("--name", default="guest")
++def cli(loud, name):
++    click.echo(f"{name} {loud!r}")
++
++
++def test_unrelated_options_leave_default_true():
++    result = CliRunner().invoke(cli, ["--name", "Ada"])
++    assert (result.exit_code, result.output) == (0, "Ada True\n")
++
++
++def test_explicit_false_with_another_option():
++    result = CliRunner().invoke(cli, ["--silent", "--name", "Ada"])
++    assert (result.exit_code, result.output) == (0, "Ada False\n")
