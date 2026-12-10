@@ -9,12 +9,13 @@ import json
 import os
 from pathlib import Path
 from time import monotonic
-from typing import Any, AsyncIterator, Callable, ClassVar
+from typing import Any, AsyncIterator, Awaitable, Callable, ClassVar
 from uuid import uuid4
 
-from agents.agent import Agent, Budget
+from agents.agent import Agent, Budget, RequestBudget
 from agents.config import clean_env, load_env_file, load_token_rates, resolve_api_config
 from agents.model_adapter import SideQuery, is_transport_failure, make_adapter
+from agents.model_response import InvalidToolStream
 from agents.permissions import WorkspacePermissions
 from agents.storage import atomic_write_text
 from agents.tool_registry import ToolRegistry
@@ -68,7 +69,7 @@ class Run:
 
 @dataclass(frozen=True)
 class Model:
-    RUNTIME_VERSION: ClassVar[int] = 3
+    RUNTIME_VERSION: ClassVar[int] = 5
 
     name: str
     protocol: str
@@ -81,6 +82,8 @@ class Model:
     fold_memory_mode: str = "single_json"
     thinking: bool = False
     on_text: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
+    max_tools: int | None = None
+    request_budget: RequestBudget | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def configured(
@@ -98,6 +101,7 @@ class Model:
     def describe(self) -> dict:
         return {
             "runtime_version": self.RUNTIME_VERSION, "model": self.name, "protocol": self.protocol, "max_tool_batches": self.max_turns,
+            "max_tool_calls": self.max_tools,
             "timeout_seconds": self.timeout, "max_tokens": self.max_tokens, "max_cost": self.max_cost,
             "fold_memory_mode": self.fold_memory_mode, "thinking": self.thinking,
             "token_rates": list(rates) if (rates := load_token_rates()) else None,
@@ -105,16 +109,17 @@ class Model:
         }
 
     def _budget(self, turns: int) -> Budget:
-        return Budget(turns, max_tokens=self.max_tokens, max_cost=self.max_cost, rates=load_token_rates())
+        return Budget(turns, max_tokens=self.max_tokens, max_cost=self.max_cost, rates=load_token_rates(),
+                      shared=self.request_budget, max_tools=self.max_tools)
 
     def _agent(self, workspace: Path, run: Run, *, edit: bool = False, protected: set[str] | None = None,
-               turns: int | None = None, **options) -> Agent:
+               turns: int | None = None, observer: Callable[[dict], None] | None = None, **options) -> Agent:
         budget = self._budget(self.max_turns if turns is None else turns)
         return Agent(
             adapter=make_adapter(self.protocol, self.name, self.key, self.base, thinking=self.thinking),
             permissions=WorkspacePermissions(workspace, edit=edit, archives=run.path / "tool-results",
                                              protected=protected),
-            budget=budget, fold_memory_mode=self.fold_memory_mode, run_observer=run.event,
+            budget=budget, fold_memory_mode=self.fold_memory_mode, run_observer=observer or run.event,
             on_text=self.on_text,
             **options,
         )
@@ -143,6 +148,9 @@ class Model:
         self, *, workspace: Path, run: Run, instructions: str, prompt: str, registry: ToolRegistry, edit: bool,
         protected: set[str] | None = None, explore: bool = False, compact_tool: bool = True,
         review_submitted: Callable[[], bool] | None = None,
+        review_evidence: Callable[[], dict] | None = None,
+        review_observer: Callable[[dict], None] | None = None,
+        review_verifier: Callable[[SideQuery], Awaitable[None]] | None = None,
         fix_verified: Callable[[], bool] | None = None,
     ) -> dict:
         is_complete = review_submitted or fix_verified
@@ -151,68 +159,123 @@ class Model:
         def observe_fold(fold: dict) -> None:
             run.write(f"folded-{fold['agent_session_id']}.json", fold["memory"])
 
+        def observe(event: dict) -> None:
+            run.event(event)
+            if review_observer:
+                review_observer(event)
+
         agent = self._agent(
             workspace, run, turns=self.max_turns - reserved_turns, edit=edit, protected=protected,
             explore=explore, compact_tool=compact_tool, max_fold_limit=2, fold_observer=observe_fold,
-            system=instructions, registry=registry,
+            system=instructions, registry=registry, observer=observe,
         )
 
+        async def run_batch(message: str, *, required_tool: str | None = None) -> dict:
+            try:
+                return await agent.run_once(message, stop_at_tool_limit=is_complete is not None,
+                                            required_tool=required_tool)
+            except InvalidToolStream:
+                if review_submitted is None:
+                    raise
+                run.event({"event": "review_tool_stream_error"})
+                return {"text": "", "stop_reason": "invalid_tool_stream"}
+
         async def execute() -> dict:
+            if (review_submitted is not None and self.max_turns == 1 and review_evidence is not None
+                    and not review_evidence()["unread_count"]):
+                agent.registry = agent.registry.subset(("submit_review",))
+                run.event({"event": "review_finalization", "complete_diff_in_prompt": True})
+                return await run_batch(prompt + "\nSubmit the review from the supplied diff in this batch.",
+                                       required_tool="submit_review")
             if is_complete is None or reserved_turns == 0:
-                return await agent.run_once(prompt, stop_at_tool_limit=is_complete is not None)
+                return await run_batch(prompt)
+            deadline = monotonic() + self.timeout
             analysis_timeout = self.timeout - min(40, self.timeout * 0.25)
             try:
-                result = await asyncio.wait_for(agent.run_once(prompt, stop_at_tool_limit=True), analysis_timeout)
+                result = await asyncio.wait_for(run_batch(prompt), analysis_timeout)
             except asyncio.TimeoutError:
                 run.event({"event": "analysis_timeout"})
                 result = {"text": "", "stop_reason": "analysis_timeout"}
-            if is_complete() or agent.current_turns >= self.max_turns:
+            if is_complete() or result["stop_reason"] == "interrupted" or agent.current_turns >= self.max_turns:
                 return result
             if review_submitted is not None:
                 run.event({"event": "review_finalization"})
                 final_limit = min(self.max_turns, agent.current_turns + reserved_turns)
+                evidence_tools = agent.registry.subset(("review_diff", "read_file", "grep_search", "compare_behavior",
+                                                        "submit_review"))
                 submit_only = agent.registry.subset(("submit_review",))
-                if final_limit - agent.current_turns > 1:
-                    agent.budget.max_turns = final_limit - 1
-                    agent.registry = agent.registry.subset(("review_diff", "read_file", "grep_search", "submit_review"))
-                    run.event({"event": "review_evidence_recheck"})
-                    try:
-                        checked = await asyncio.wait_for(agent.run_once(
-                            "Use this round for one focused evidence batch if there are unread diffs or a likely finding needs checking. "
-                            "Read the relevant diff pages, old or new source, or a specific caller. "
-                            "If the evidence is already sufficient, submit directly. The last tool batch is held for submission.",
-                            stop_at_tool_limit=True,
-                        ), min(12, (self.timeout - analysis_timeout) / 2))
-                    except asyncio.TimeoutError:
-                        run.event({"event": "review_evidence_recheck_timeout"})
+                attempts = final_limit - agent.current_turns
+                for attempt in range(attempts):
+                    pending = review_evidence() if review_evidence is not None else None
+                    if attempt:
+                        run.event({"event": "review_submission_retry", "previous_stop": result["stop_reason"]})
+                    agent.budget.max_turns = agent.current_turns + 1
+                    last = attempt == attempts - 1
+                    if last:
+                        agent.registry = submit_only
+                        closing = (
+                            "Finish the review in this last batch. Call submit_review now. Correct prior errors using "
+                            "the returned source and omit optional citations you cannot support. For each supported defect, "
+                            "give the changed line and set behavior to {trigger, old_behavior, new_behavior} or cite a "
+                            "supporting behavior_check. Submit an empty findings array if no claim is supported."
+                        )
                     else:
-                        result["text"] += "\n" + checked["text"]
-                        result["stop_reason"] = checked["stop_reason"]
-                        if review_submitted():
-                            return result
-                agent.budget.max_turns = final_limit
-                agent.registry = submit_only
-                closing = ("Submit the supported findings with submit_review. Give the triggering input or caller and the old "
-                           "and new outcomes. Anchor each finding to the changed root cause. Use changed tests as evidence "
-                           "when they reveal the same outcome. Submit an empty list if the evidence supports no regression.")
-            else:
-                agent.budget.max_turns = self.max_turns
-                run.event({"event": "fix_finalization"})
-                closing = ("Use the remaining tool batches for the repair. Work from the failing test evidence and the code already inspected. "
-                           "Make the smallest edit that fixes the cause across affected inputs. Run verify_fix_tests on the candidate.")
-            final = await agent.run_once(closing, stop_at_tool_limit=True)
+                        agent.registry = evidence_tools
+                        run.event({"event": "review_evidence_recheck", "pending": pending})
+                        closing = (
+                            "Call submit_review now if the evidence supports your findings. If a specific question remains, "
+                            "use this batch for targeted reads, including any exact source requested by the submission validator. "
+                            "The last batch is reserved for the report."
+                        )
+                    if pending:
+                        closing += "\nHost coverage and validation state:\n" + json.dumps(pending, ensure_ascii=False)
+                    if last:
+                        final = await run_batch(closing, required_tool="submit_review")
+                    else:
+                        recheck_timeout = min(12, max(0, deadline - monotonic()) / 2)
+                        try:
+                            final = await asyncio.wait_for(run_batch(closing), recheck_timeout)
+                        except asyncio.TimeoutError:
+                            run.event({"event": "review_evidence_recheck_timeout"})
+                            continue
+                    result["text"] += "\n" + final["text"]
+                    result["stop_reason"] = final["stop_reason"]
+                    if (review_submitted() or final["stop_reason"] in {"terminal", "interrupted"}
+                            or agent.budget.exceeded(include_turns=False)):
+                        break
+                return result
+            agent.budget.max_turns = self.max_turns
+            run.event({"event": "fix_finalization"})
+            closing = ("Use the remaining tool batches for the repair. Work from the failing test evidence and the code already inspected. "
+                       "Make the smallest edit that fixes the cause across affected inputs. Run verify_fix_tests on the candidate.")
+            final = await run_batch(closing)
             result["text"] += "\n" + final["text"]
             result["stop_reason"] = final["stop_reason"]
             return result
 
         try:
+            deadline = monotonic() + self.timeout
             result = await asyncio.wait_for(execute(), self.timeout)
+            if review_verifier is not None and review_submitted is not None and review_submitted():
+                async def query(system: str, prompt: str, *, max_tokens: int) -> str:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("The review deadline was reached.")
+                    run.event({"event": "finding_verification_request"})
+                    return await asyncio.wait_for(agent.side_query(system, prompt, max_tokens=max_tokens), remaining)
+
+                await review_verifier(query)
         except Exception as exc:
             run.event({"event": "model_error", "reason": model_failure(exc)})
             raise
         finally:
             await agent.aclose()
         result["tokens"] = {"input": agent.budget.input_tokens, "output": agent.budget.output_tokens}
+        result["usage"] = {"tool_batches": agent.current_turns,
+                           "input_tokens": agent.budget.input_tokens + agent.budget.additional_input,
+                           "output_tokens": agent.budget.output_tokens,
+                           "side_input_tokens": agent.budget.side_input + agent.budget.side_additional_input,
+                           "side_output_tokens": agent.budget.side_output}
         atomic_write_text(run.path / "assistant.txt", result["text"])
         run.event({"event": "model_finished", "tokens": result["tokens"], "tool_batches": agent.current_turns,
                    "side_tokens": {"input": agent.budget.side_input, "output": agent.budget.side_output},

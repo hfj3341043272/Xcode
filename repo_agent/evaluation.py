@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import hashlib
+from itertools import product
 import json
 from pathlib import Path
 import shutil
@@ -9,10 +11,11 @@ from typing import Annotated, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from agents.agent import RequestBudget
 from agents.storage import atomic_write_bytes
 
 from .fix import TestPlan, check_tests, correct_baseline, fix
-from .review import changed_line_ranges, review
+from .review import changed_line_ranges, read_review, review
 from .runtime import Model, Run, provider_error
 from .sandbox import PytestRunner
 from .workspace import Repository, RepositoryError, git
@@ -22,12 +25,26 @@ class ManifestRow(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+TermGroup = Annotated[list[Annotated[str, Field(min_length=1)]], Field(min_length=1)]
+
+
 class Expected(ManifestRow):
     path: str
     start_line: Annotated[int, Field(gt=0)]
     end_line: Annotated[int, Field(gt=0)]
     side: Literal["old", "new"] = "new"
+    severity: Literal["high", "medium", "low"] | None = None
     any_terms: list[str] = Field(default_factory=list)
+    required_term_groups: list[TermGroup] = Field(default_factory=list)
+    trigger: str | None = None
+    base_behavior: str | None = None
+    head_behavior: str | None = None
+
+
+class Reproduction(ManifestRow):
+    source: Annotated[str, Field(min_length=1, max_length=4000)]
+    base_output: str
+    head_output: str
 
 
 class ReviewCase(ManifestRow):
@@ -38,6 +55,7 @@ class ReviewCase(ManifestRow):
     source: str
     focus: str = "correctness and regressions"
     expected: list[Expected]
+    reproduction: Reproduction | None = None
 
 
 class FixCase(ManifestRow):
@@ -58,6 +76,7 @@ class FixCase(ManifestRow):
 class Manifest(ManifestRow):
     name: str
     kind: Literal["development", "formal"]
+    split: Literal["development", "validation", "holdout"] | None = None
     reviews: list[ReviewCase] = Field(default_factory=list)
     fixes: list[FixCase] = Field(default_factory=list)
 
@@ -104,13 +123,15 @@ def _runtime_signature() -> str:
 async def validate_manifest(
     manifest_path: Path, *, output: Path, runner: PytestRunner | None,
     progress: Callable[[dict], None] | None = None, case_ids: tuple[str, ...] = (),
+    probe_runner: PytestRunner | None = None,
 ) -> tuple[Path, dict]:
     manifest = _load_manifest(manifest_path, case_ids)
     if manifest.fixes and runner is None:
         raise ValueError("Fix validation requires --image or --local-tests.")
     root = manifest_path.resolve().parent
     run = Run(output, "eval_validation", dataset=manifest.name, kind=manifest.kind,
-              environment=runner.describe() if runner else None)
+              environment=runner.describe() if runner else None,
+              review_environment=probe_runner.describe() if probe_runner else None)
     rows = []
 
     def save() -> dict:
@@ -125,6 +146,11 @@ async def validate_manifest(
                 repo = Repository(root / case.repo)
                 if isinstance(case, ReviewCase):
                     _validate_review(case, repo, row)
+                    if case.reproduction:
+                        if probe_runner is None:
+                            row["reproduction"] = "pending"
+                        else:
+                            await _validate_reproduction(case.reproduction, repo, row, probe_runner)
                 else:
                     assert runner is not None
                     await _validate_fix(case, root, repo, runner, run, row, len(rows) + 1)
@@ -149,6 +175,17 @@ async def validate_manifest(
     return run.path, save()
 
 
+async def _validate_reproduction(case: Reproduction, repo: Repository, row: dict, runner: PytestRunner) -> None:
+    observations = {}
+    row["reproduction"] = observations
+    for side, revision, expected in (("base", row["merge_base"], case.base_output), ("head", row["head"], case.head_output)):
+        with repo.snapshot(revision, exclude_protected=True) as snapshot:
+            result = await runner.run_probe(snapshot.path, case.source)
+        observations[side] = {"expected": expected, **result}
+        if result["outcome"] != "completed" or result["exit_code"] != 0 or result["shortened"] or result["output"].strip() != expected:
+            raise ValueError(f"The pinned {side} reproduction differs from the expected observation.")
+
+
 def _validate_review(case: ReviewCase, repo: Repository, row: dict) -> None:
     base, head = repo.commit(case.base), repo.commit(case.head)
     ancestor = repo.merge_base(base, head)
@@ -157,11 +194,16 @@ def _validate_review(case: ReviewCase, repo: Repository, row: dict) -> None:
                changed_paths=paths, expected_findings=len(case.expected))
     if not paths:
         raise ValueError("Review contains no changed paths.")
+    changes = repo.changes(ancestor, head)
     for gold in case.expected:
-        if gold.path in paths:
-            diff = repo.diff(ancestor, head, gold.path, context=0)
+        change = next((item for item in changes
+                       if gold.path == (item.old_path if gold.side == "old" else item.new_path)), None)
+        if change is not None:
+            diff = repo.diff(ancestor, head, change.path, context=0, old_path=change.old_path)
             lines = changed_line_ranges(diff, gold.side)
             if any(lines.start <= gold.end_line and gold.start_line < lines.stop for lines in lines):
+                continue
+            if change.status == "renamed" and gold.start_line == 1 and not list(changed_line_ranges(diff, gold.side)):
                 continue
         raise ValueError(f"Expected finding {gold.path}:{gold.start_line}-{gold.end_line} misses the {gold.side} diff.")
 
@@ -202,15 +244,24 @@ async def _validate_fix(
 def grade_review(report: dict, expected: list[Expected]) -> dict:
     findings = report["findings"]
 
-    def matches(finding: dict, gold: Expected) -> bool:
-        text = " ".join(finding[key] for key in ("title", "evidence", "impact")).casefold()
-        return (
-            finding["path"] == gold.path and finding["side"] == gold.side
-            and gold.start_line <= finding["line"] <= gold.end_line
-            and (not gold.any_terms or any(term.casefold() in text for term in gold.any_terms))
-        )
+    def mismatches(finding: dict, gold: Expected) -> list[str]:
+        text = " ".join(
+            [finding[key] for key in ("title", "evidence", "impact")]
+            + list((finding.get("behavior") or {}).values())
+        ).casefold()
+        checks = {
+            "path": finding["path"] == gold.path,
+            "side": finding["side"] == gold.side,
+            "line": gold.start_line <= finding["line"] <= gold.end_line,
+            "keywords": not gold.any_terms or any(term.casefold() in text for term in gold.any_terms),
+            "behavior_keywords": all(any(term.casefold() in text for term in group)
+                                     for group in gold.required_term_groups),
+            "severity": gold.severity is None or finding.get("severity") == gold.severity,
+        }
+        return [field for field, matched in checks.items() if not matched]
 
-    overlaps = [[index for index, gold in enumerate(expected) if matches(finding, gold)] for finding in findings]
+    differences = [[mismatches(finding, gold) for gold in expected] for finding in findings]
+    overlaps = [[index for index, fields in enumerate(row) if not fields] for row in differences]
     assigned: dict[int, int] = {}
 
     def assign(finding_index: int, seen: set[int]) -> bool:
@@ -225,15 +276,59 @@ def grade_review(report: dict, expected: list[Expected]) -> dict:
 
     for index in range(len(findings)):
         assign(index, set())
+    matched_findings = set(assigned.values())
+    unmatched = []
+    for index, finding in enumerate(findings):
+        if index in matched_findings:
+            continue
+        row = differences[index]
+        closest = min(range(len(row)), key=lambda gold: ("path" in row[gold], len(row[gold])), default=None)
+        reasons = ["no_expected_findings"] if closest is None else (row[closest] or ["already_matched"])
+        unmatched.append({"finding": finding["id"], "closest_expected_index": closest, "reasons": reasons})
     true = len(assigned)
     return {
         "tp": true, "fp": len(findings) - true, "fn": len(expected) - true,
         "matches": [{"finding": findings[index]["id"], "expected_index": gold} for gold, index in sorted(assigned.items())],
+        "unmatched_expected": [gold for gold in range(len(expected)) if gold not in assigned],
+        "unmatched_findings": unmatched,
     }
 
 
 def _ratio(numerator: int, denominator: int) -> float | None:
     return numerator / denominator if denominator else None
+
+
+def _rule_summary(reviews: list[dict]) -> dict:
+    usage = {}
+    independent = {"confirmed", "rejected", "insufficient_evidence", "duplicate"}
+    for row in reviews:
+        current = set(row.get("rules_loaded", ()))
+        for rule in current:
+            counts = usage.setdefault(rule, {
+                "loaded": 0, "linked": 0, "matched": 0, "unmatched": 0,
+                "estimated_prompt_tokens": 0, "last_loaded_at": None,
+                **dict.fromkeys(sorted(independent), 0),
+            })
+            counts["loaded"] += 1
+            details = row.get("rule_loads", {}).get(rule, {})
+            counts["estimated_prompt_tokens"] += details.get("estimated_prompt_tokens", 0)
+            if loaded_at := details.get("loaded_at"):
+                counts["last_loaded_at"] = max(counts["last_loaded_at"] or loaded_at, loaded_at)
+        hits = {match["finding"] for match in row.get("matches", [])}
+        unmatched = {item["finding"] for item in row.get("unmatched_findings", [])}
+        links = {**row.get("finding_rules", {}), **row.get("unconfirmed_finding_rules", {})}
+        for finding, rules in links.items():
+            verdict = row.get("finding_verdicts", {}).get(finding)
+            for rule in current.intersection(rules):
+                counts = usage[rule]
+                counts["linked"] += 1
+                counts["matched"] += finding in hits
+                counts["unmatched"] += finding in unmatched
+                if verdict in independent:
+                    counts[verdict] += 1
+    for counts in usage.values():
+        counts["precision_when_cited"] = _ratio(counts["matched"], counts["matched"] + counts["unmatched"])
+    return usage
 
 
 def summarize(rows: list[dict]) -> dict:
@@ -242,15 +337,39 @@ def summarize(rows: list[dict]) -> dict:
         reviews = [row for row in rows if row["mode"] == "review" and row["group"] == group]
         graded = [row for row in reviews if row["status"] != "provider_error"]
         tp, fp, fn = (sum(row[key] for row in graded) for key in ("tp", "fp", "fn"))
+        complete = sum(row["status"] == "complete" for row in reviews)
+        completed = [row for row in reviews if row["status"] == "complete"]
         clean = [row for row in reviews if row["clean"] and row["status"] == "complete"]
+        usage = [row["usage"] for row in reviews if row.get("usage") is not None]
+        elapsed = [row["elapsed_seconds"] for row in reviews if row.get("elapsed_seconds") is not None]
         summary["review"][group] = {
-            "tasks": len(reviews), "complete": sum(row["status"] == "complete" for row in reviews),
+            "tasks": len(reviews), "complete": complete, "complete_rate": _ratio(complete, len(reviews)),
             "partial": sum(row["status"] == "partial" for row in reviews),
             "failed": sum(row["status"] == "failed" for row in reviews),
             "provider_errors": len(reviews) - len(graded),
             "tp": tp, "fp": fp, "fn": fn, "precision": _ratio(tp, tp + fp), "recall": _ratio(tp, tp + fn),
+            "f1": _ratio(2 * tp, 2 * tp + fp + fn),
+            "end_to_end_recall": _ratio(sum(row["tp"] for row in completed),
+                                        sum(row["tp"] + row["fn"] for row in reviews)),
+            "diff_coverage": _ratio(sum(row.get("files_reviewed", 0) for row in reviews),
+                                    sum(row.get("changed_files", 0) for row in reviews)),
             "clean_reviewed": len(clean), "clean_false_positive_rate": _ratio(sum(row["fp"] > 0 for row in clean), len(clean)),
+            "usage_recorded": len(usage),
+            "usage": {key: sum(item[key] for item in usage) if usage else None
+                      for key in ("input_tokens", "output_tokens", "side_input_tokens", "side_output_tokens", "tool_batches")},
+            "timed_tasks": len(elapsed), "elapsed_seconds": round(sum(elapsed), 3) if elapsed else None,
         }
+        summary["review"][group]["rule_usage"] = _rule_summary(reviews)
+        decisions = {
+            status: sum(row.get("verification", []).count(status) for row in reviews)
+            for status in ("confirmed", "rejected", "insufficient_evidence", "duplicate", "anchored")
+        }
+        judged = sum(count for status, count in decisions.items() if status != "anchored")
+        summary["review"][group].update(
+            independent_verification=decisions,
+            evidence_confirmation_rate=_ratio(decisions["confirmed"], judged),
+            duplicate_rate=_ratio(decisions["duplicate"], judged),
+        )
     fixes = [row for row in rows if row["mode"] == "fix"]
     if fixes:
         summary["fix"] = {
@@ -266,7 +385,12 @@ async def evaluate(
     manifest_path: Path, *, model: Model, output: Path, runner: PytestRunner | None,
     baseline_skill: Path, evolved_skill: Path | None, progress: Callable[[dict], None] | None = None,
     checkpoint: Path | None = None, case_ids: tuple[str, ...] = (), review_groups: tuple[str, ...] | None = None,
+    probe_runner: PytestRunner | None = None,
+    verify_findings: bool = False,
+    repeat: int = 1, total_tokens: int | None = None, total_requests: int | None = None,
 ) -> tuple[Path, dict]:
+    if repeat < 1 or any(limit is not None and limit < 1 for limit in (total_tokens, total_requests)):
+        raise ValueError("Evaluation repeats and budget limits must be positive.")
     manifest = _load_manifest(manifest_path, case_ids)
     if manifest.fixes and runner is None:
         raise ValueError("Fix evaluation requires --image or --local-tests.")
@@ -311,6 +435,7 @@ async def evaluate(
                             "visible_test_patch": visible_name, "test_patch": grading_name})
     frozen_manifest = {
         "name": manifest.name, "kind": manifest.kind,
+        "split": manifest.split,
         "reviews": [
             {**case.model_dump(mode="json"), "repo": str(repo.path), "base": base, "head": head}
             for case, repo, base, head in prepared_reviews
@@ -319,22 +444,34 @@ async def evaluate(
     }
     frozen_files["manifest.json"] = (json.dumps(frozen_manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     settings = {
-        "dataset": manifest.name, "kind": manifest.kind, "environment": runner.describe() if runner else None,
-        "planned_runs": len(prepared_reviews) * len(fixed_skills) + len(prepared_fixes),
+        "dataset": manifest.name, "kind": manifest.kind, "split": manifest.split,
+        "environment": runner.describe() if runner else None,
+        "review_environment": probe_runner.describe() if probe_runner else None,
+        "independent_verifier": verify_findings,
+        "repeat": repeat, "total_tokens_limit": total_tokens, "total_requests_limit": total_requests,
+        "planned_runs": repeat * (len(prepared_reviews) * len(fixed_skills) + len(prepared_fixes)),
+        "selected_cases": list(case_ids),
         "review_groups": [group for group, _ in fixed_skills],
         "inputs_sha256": {name: hashlib.sha256(content).hexdigest() for name, content in frozen_files.items()},
         "runtime_sha256": _runtime_signature(), **model.describe(),
     }
     attempt = {}
     rows: list[dict] = []
+    pool = None
+    if total_tokens is not None or total_requests is not None:
+        pool = RequestBudget(total_tokens, total_requests)
+        model = replace(model, request_budget=pool)
     if checkpoint is not None:
         previous = _read_checkpoint(checkpoint)
         if any(previous.get(key) != value for key, value in settings.items()):
             raise ValueError("Checkpoint settings, source, or frozen inputs differ. Start a fresh evaluation.")
         rows.extend(row for row in previous["cases"]
                     if row["status"] != "provider_error" and not provider_error(row.get("reason")))
+        if pool:
+            pool.tokens = previous["aggregate_usage"]["tokens"]
+            pool.requests = previous["aggregate_usage"]["requests"]
         attempt = {"resumed_from": previous["run_id"], "reused_runs": len(rows)}
-    reused = {(row["id"], row.get("group")) for row in rows}
+    reused = {(row["id"], row.get("group"), row.get("attempt", 1)) for row in rows}
     run = Run(output, "eval", **settings, **attempt)
     if checkpoint is not None:
         _copy_checkpoint_evidence(checkpoint, run.path, rows)
@@ -343,8 +480,16 @@ async def evaluate(
     groups = [(group, run.path / f"{group}-skill.md" if text is not None else None) for group, text in fixed_skills]
     def save() -> dict:
         report = {**run.details, "summary": summarize(rows), "cases": rows}
+        if pool:
+            report["aggregate_usage"] = {"tokens": pool.tokens, "requests": pool.requests}
         run.write("evaluation.json", report)
         return report
+
+    def budget_stop() -> bool:
+        if pool is not None and (reason := pool.exceeded()):
+            run.finish("partial", reason=reason, runs=len(rows))
+            return True
+        return False
 
     def record(row: dict) -> bool:
         rows.append(row)
@@ -358,34 +503,50 @@ async def evaluate(
 
     try:
         save()
-        for case, repo, base, head in prepared_reviews:
-            for group, skill in groups:
-                if (case.id, group) in reused:
-                    continue
-                try:
-                    artifact, report = await review(repo, base, head, focus=case.focus, skill=skill, model=model, output=run.path)
-                except RepositoryError as exc:
-                    artifact = None
-                    report = {"status": "failed", "findings": [], "reason": str(exc), "tokens": None}
-                stop = record({
-                    "id": case.id, "source": case.source, "mode": "review", "group": group,
-                    "base": base, "head": head, "status": report["status"], "reason": report["reason"],
-                    "skill_sha256": report.get("skill_sha256"), "clean": not case.expected,
-                    "tokens": report["tokens"], "artifact": artifact.name if artifact else None,
-                    **grade_review(report, case.expected),
-                })
-                if stop:
-                    return run.path, save()
-        for case, repo, commit, training, grading, visible_patch, test_patch in prepared_fixes:
-            if (case.id, None) in reused:
+        for attempt_no, (case, repo, base, head), (group, skill) in product(range(1, repeat + 1), prepared_reviews, groups):
+            if (case.id, group, attempt_no) in reused:
                 continue
+            if budget_stop():
+                return run.path, save()
+            try:
+                artifact, report = await review(repo, base, head, focus=case.focus, skill=skill, model=model,
+                                                output=run.path, evaluation_split=manifest.split, probe_runner=probe_runner,
+                                                verify_findings=verify_findings)
+            except RepositoryError as exc:
+                artifact = None
+                report = {"status": "failed", "findings": [], "reason": str(exc), "tokens": None}
+            stop = record({
+                "id": case.id, "source": case.source, "mode": "review", "group": group,
+                "base": base, "head": head, "status": report["status"], "reason": report["reason"],
+                "skill_sha256": report.get("skill_sha256"), "clean": not case.expected,
+                "tokens": report["tokens"], "artifact": artifact.name if artifact else None,
+                "attempt": attempt_no, "files_reviewed": len(report.get("files_reviewed", [])),
+                "changed_files": len(report.get("changes", [])),
+                "verification": [item["status"] for item in report.get("finding_verification", [])],
+                "finding_verdicts": {item["finding"]: item["status"] for item in report.get("finding_verification", [])},
+                "rules_loaded": [item["id"] for item in report.get("skill_rules", [])],
+                "rule_loads": {item["id"]: {key: item[key] for key in ("loaded_at", "estimated_prompt_tokens")}
+                               for item in report.get("skill_rules", [])},
+                "finding_rules": {item["id"]: item.get("rule_ids", []) for item in report["findings"]},
+                "unconfirmed_finding_rules": {item["id"]: item.get("rule_ids", [])
+                                              for item in report.get("unconfirmed_findings", [])},
+                "usage": report.get("usage"), "elapsed_seconds": report.get("elapsed_seconds"),
+                **grade_review(report, case.expected),
+            })
+            if stop:
+                return run.path, save()
+        for attempt_no, (case, repo, commit, training, grading, visible_patch, test_patch) in product(range(1, repeat + 1), prepared_fixes):
+            if (case.id, None, attempt_no) in reused:
+                continue
+            if budget_stop():
+                return run.path, save()
             assert runner is not None
             artifact, report = await fix(repo, commit, issue=case.issue, plan=training, runner=runner, model=model,
                                          output=run.path, test_patch=visible_patch)
             row = {
                 "id": case.id, "source": case.source, "mode": "fix", "commit": commit,
                 "artifact": artifact.name, "status": "provider_error" if report["status"] == "provider_error" else "unresolved",
-                "reason": report["reason"], "tokens": report["tokens"],
+                "reason": report["reason"], "tokens": report["tokens"], "attempt": attempt_no,
                 "f2p_total": len(grading.fail_to_pass), "p2p_total": len(grading.pass_to_pass), "f2p_passed": 0, "p2p_passed": 0,
             }
             if report["patch_sha256"]:
@@ -413,6 +574,72 @@ def _read_checkpoint(directory: Path) -> dict:
     return report
 
 
+def compare_evaluations(baseline: Path, candidate: Path, output: Path) -> Path:
+    left, right = (_read_checkpoint(path) for path in (baseline, candidate))
+    settings = ("inputs_sha256", "model", "protocol", "endpoint_sha256", "thinking", "fold_memory_mode", "token_rates",
+                "max_tokens", "max_cost", "max_tool_batches", "max_tool_calls", "timeout_seconds", "review_environment",
+                "environment", "repeat", "review_groups", "total_tokens_limit", "total_requests_limit")
+    differences = [key for key in settings if left.get(key) != right.get(key)]
+    if differences:
+        raise ValueError("Evaluation settings differ for " + ", ".join(differences) + ".")
+    runs = [{(row["id"], row.get("group"), row.get("attempt", 1)): row for row in report["cases"]}
+            for report in (left, right)]
+    rows = []
+    for key in dict.fromkeys([*runs[0], *runs[1]]):
+        before = runs[0].get(key, {})
+        after = runs[1].get(key, {})
+        old_hits, new_hits = ({item["expected_index"] for item in row.get("matches", [])}
+                              if row.get("status") == "complete" else set() for row in (before, after))
+        rows.append({"id": key[0], "group": key[1], "attempt": key[2],
+                     "baseline_status": before.get("status", "not_run"), "candidate_status": after.get("status", "not_run"),
+                     "gained": sorted(new_hits - old_hits), "lost": sorted(old_hits - new_hits),
+                     "baseline_fp": before.get("fp"), "candidate_fp": after.get("fp")})
+    run = Run(output, "eval_comparison", baseline=left["run_id"], candidate=right["run_id"],
+              baseline_runtime_sha256=left.get("runtime_sha256"), candidate_runtime_sha256=right.get("runtime_sha256"),
+              same_review_verifier=left.get("independent_verifier") == right.get("independent_verifier"),
+              baseline_verifier=left.get("independent_verifier"), candidate_verifier=right.get("independent_verifier"))
+    run.finish("complete")
+    run.write("comparison.json", {**run.details, "cases": rows, "baseline_summary": left["summary"],
+                                  "candidate_summary": right["summary"]})
+    return run.path
+
+
+def review_artifact(directory: Path, name: object) -> Path:
+    directory = directory.resolve()
+    if not isinstance(name, str) or not name or Path(name).name != name:
+        raise ValueError("The evaluation references an invalid Review artifact.")
+    child = directory / name
+    report = child / "review.json"
+    if child.resolve().parent != directory or report.resolve() != report:
+        raise ValueError("Review evidence must stay inside its evaluation directory.")
+    return report
+
+
+def evaluated_review(directory: Path, case_id: str, group: str, attempt: int = 1) -> tuple[Path, ReviewCase, dict]:
+    directory = directory.resolve()
+    evaluation = _read_checkpoint(directory)
+    manifest_path = directory / "manifest.json"
+    if hashlib.sha256(manifest_path.read_bytes()).hexdigest() != evaluation.get("inputs_sha256", {}).get("manifest.json"):
+        raise ValueError("The frozen manifest differs from the evaluation record.")
+    manifest = _load_manifest(manifest_path)
+    if manifest.split in {"validation", "holdout"}:
+        raise ValueError("Independent validation cases are reserved for checking candidates.")
+    case = next((item for item in manifest.reviews if item.id == case_id), None)
+    rows = [row for row in evaluation["cases"] if row.get("mode") == "review"
+            and row.get("id") == case_id and row.get("group") == group and row.get("attempt", 1) == attempt]
+    if case is None or len(rows) != 1 or rows[0].get("status") != "complete":
+        raise ValueError("Choose one completed Review case and Skill group from the evaluation.")
+    row = rows[0]
+    path = review_artifact(directory, row.get("artifact"))
+    report = read_review(path)
+    expected = {"run_id": row["artifact"], "status": "complete", "base": case.base, "head": case.head,
+                "repo": str(case.repo), "skill_sha256": row.get("skill_sha256"), "evaluation_split": manifest.split}
+    if any(report.get(key) != value for key, value in expected.items()):
+        raise ValueError("The Review artifact differs from the frozen evaluation case.")
+    score = grade_review(report, case.expected)
+    return path, case, {"run_id": evaluation["run_id"], "case": case_id, "group": group, "attempt": attempt, **score}
+
+
 def _copy_checkpoint_evidence(source: Path, target: Path, rows: list[dict]) -> None:
     source = source.resolve()
     artifacts = {row["artifact"] for row in rows if row.get("artifact")}
@@ -437,12 +664,20 @@ async def resume_evaluation(
     if environment:
         runner = PytestRunner(local=environment["executor"] == "local", image=environment.get("image_id"),
                               timeout=environment["timeout_seconds"])
+    review_environment = previous.get("review_environment")
+    probe_runner = (PytestRunner(local=False, image=review_environment["image_id"], timeout=review_environment["timeout_seconds"])
+                    if review_environment else None)
     model = Model.configured(name=previous["model"], protocol=previous["protocol"],
                              max_turns=previous["max_tool_batches"], timeout=previous["timeout_seconds"],
                              max_tokens=previous["max_tokens"], max_cost=previous["max_cost"],
+                             max_tools=previous.get("max_tool_calls"),
                              fold_memory_mode=previous["fold_memory_mode"], thinking=previous["thinking"])
     evolved_skill = checkpoint / "evolved-skill.md"
-    return await evaluate(checkpoint / "manifest.json", model=model, output=output, runner=runner,
+    return await evaluate(checkpoint / "manifest.json", model=model, output=output, runner=runner, probe_runner=probe_runner,
+                          verify_findings=previous.get("independent_verifier", False),
+                          repeat=previous.get("repeat", 1), total_tokens=previous.get("total_tokens_limit"),
+                          total_requests=previous.get("total_requests_limit"),
+                          case_ids=tuple(previous.get("selected_cases", ())),
                           baseline_skill=checkpoint / "baseline-skill.md",
                           evolved_skill=evolved_skill if evolved_skill.is_file() else None,
                           progress=progress, checkpoint=checkpoint, review_groups=tuple(previous["review_groups"]))

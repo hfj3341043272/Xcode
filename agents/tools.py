@@ -65,7 +65,7 @@ def _load_text_file(path: Path) -> _TextFile:
     return _TextFile(text, encoding, b"", hashlib.sha256(data).digest())
 
 
-def _read_file(file: _TextFile, start: int = 1, end: int | None = None) -> str:
+def _read_file(file: _TextFile, start: int = 1, end: int | None = None) -> tuple[str, int, bool]:
     lines = _LINE_BREAK.split(file.text)
     if start > len(lines):
         raise ValueError(f"Start line {start} is past the end of the file ({len(lines)} lines).")
@@ -74,11 +74,15 @@ def _read_file(file: _TextFile, start: int = 1, end: int | None = None) -> str:
         raise ValueError("end_line must be at least start_line.")
     output = []
     size = 0
+    last_read = start - 1
+    shortened = False
     for number in range(start, last + 1):
         line = f"{number:4d} | {lines[number - 1]}"
         if size + len(line) > MAX_READ_CHARS:
+            shortened = True
             if not output:
                 output.append(line[:MAX_READ_CHARS] + " [line truncated]")
+                last_read = number
                 number += 1
             output.append(
                 f"[More text starts at line {number}. Total file lines: {len(lines)}.]"
@@ -86,11 +90,12 @@ def _read_file(file: _TextFile, start: int = 1, end: int | None = None) -> str:
             )
             break
         output.append(line)
+        last_read = number
         size += len(line) + 1
     else:
         if last < len(lines):
             output.append(f"[More text starts at line {last + 1}. Total file lines: {len(lines)}.]")
-    return "\n".join(output)
+    return "\n".join(output), last_read, shortened
 
 
 def _replacement_span(text: str, old_string: str) -> tuple[int, int]:
@@ -163,15 +168,18 @@ def _list_files(base: Path, pattern: str, context: ToolContext) -> str:
     return "\n".join(files) if files else "No files found matching the pattern."
 
 
-def _grep_search(base: Path, pattern: str, include: str | None, context: ToolContext) -> str:
+def _grep_search(base: Path, pattern: str, include: str | None, context: ToolContext) -> tuple[str, list[dict], bool]:
     if not base.is_file() and not base.is_dir():
         raise ValueError(f"Search path not found: {base}")
     regex = re.compile(pattern)
     paths = (base,) if base.is_file() else _visible_files(base, "**/*", context, "grep_search")
     matches = []
+    locations = []
+    limited = False
     for count, path in enumerate(paths, 1):
         if count > 5000:
             matches.append("[Search stopped after 5000 files. Narrow the search path.]")
+            limited = True
             break
         if include and not fnmatch.fnmatch(path.name, include):
             continue
@@ -183,19 +191,24 @@ def _grep_search(base: Path, pattern: str, include: str | None, context: ToolCon
             if regex.search(line):
                 if len(matches) >= 100:
                     matches.append("[Stopped after 100 matches. Narrow the search.]")
-                    return "\n".join(matches)
+                    return "\n".join(matches), locations, True
                 location = path.relative_to(context.permissions.workspace).as_posix()
                 matches.append(f"{location}:{number}:{line[:2000]}")
-    return "\n".join(matches) if matches else "No matches found."
+                locations.append({"path": location, "line": number})
+    return ("\n".join(matches) if matches else "No matches found."), locations, limited
 
 
 async def read_file(args: ReadFileArgs, context: ToolContext) -> ToolResult:
     path = context.path
     assert path is not None
     file = _load_text_file(path)
-    text = _read_file(file, args.start_line, args.end_line)
+    text, last, shortened = _read_file(file, args.start_line, args.end_line)
     context.read_versions[path] = file.version
-    return ToolResult(text)
+    evidence = None
+    if path.is_relative_to(context.permissions.workspace):
+        evidence = {"kind": "source_window", "path": path.relative_to(context.permissions.workspace).as_posix(),
+                    "side": "new", "start_line": args.start_line, "end_line": last, "shortened": shortened}
+    return ToolResult(text, evidence=evidence)
 
 
 async def list_files(args: ListFilesArgs, context: ToolContext) -> ToolResult:
@@ -205,7 +218,9 @@ async def list_files(args: ListFilesArgs, context: ToolContext) -> ToolResult:
 
 async def grep_search(args: GrepSearchArgs, context: ToolContext) -> ToolResult:
     assert context.path is not None
-    return ToolResult(await asyncio.to_thread(_grep_search, context.path, args.pattern, args.include, context))
+    text, locations, limited = await asyncio.to_thread(_grep_search, context.path, args.pattern, args.include, context)
+    return ToolResult(text, evidence={"kind": "search", "scope": context.path.relative_to(context.permissions.workspace).as_posix(),
+                                      "match_count": len(locations), "matches": locations[:24], "limited": limited})
 
 
 def _read_for_write(context: ToolContext) -> _TextFile | None:

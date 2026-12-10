@@ -20,6 +20,7 @@ class ToolResult:
     text: str
     ok: bool = True
     terminal: bool = False
+    evidence: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

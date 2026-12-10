@@ -41,3 +41,7 @@ class ModelResponse:
 
 class ModelProtocolError(RuntimeError):
     """A provider returned an incomplete or unusable message."""
+
+
+class InvalidToolStream(ModelProtocolError):
+    """The provider streamed tool input that the SDK could not parse."""

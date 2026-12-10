@@ -19,7 +19,9 @@ class ScriptedAdapter:
         adapter_type = OpenAIAdapter if protocol == "openai" else AnthropicAdapter
         self.append_results = adapter_type(self.model, "offline", client=object()).append_results
 
-    async def generate(self, system, messages, tools, *, on_text, on_retry):
+    async def generate(self, system, messages, tools, *, on_text, on_retry, required_tool=None):
+        if required_tool:
+            assert [tool["name"] for tool in tools] == [required_tool]
         self.requests.append((system, deepcopy(messages), [tool["name"] for tool in tools]))
         reply = next(self.responses)
         if isinstance(reply, Exception):

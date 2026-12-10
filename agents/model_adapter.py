@@ -12,7 +12,7 @@ import anthropic
 import httpx2
 import openai
 
-from .model_response import ModelProtocolError, ModelResponse, TokenUsage, ToolCall
+from .model_response import InvalidToolStream, ModelProtocolError, ModelResponse, TokenUsage, ToolCall
 
 TextCallback = Callable[[str], None]
 RetryCallback = Callable[[dict[str, Any]], None]
@@ -24,7 +24,8 @@ class ModelAdapter(Protocol):
     protocol: str
 
     async def generate(self, system: str, messages: list[dict], tools: list[dict], *,
-                       on_text: TextCallback, on_retry: RetryCallback) -> ModelResponse: ...
+                       on_text: TextCallback, on_retry: RetryCallback,
+                       required_tool: str | None = None) -> ModelResponse: ...
 
     def append_results(self, messages: list[dict], results: list[tuple[ToolCall, str, bool]]) -> None: ...
 
@@ -132,7 +133,8 @@ class OpenAIAdapter:
         return params
 
     async def generate(self, system: str, messages: list[dict], tools: list[dict], *,
-                       on_text: TextCallback, on_retry: RetryCallback) -> ModelResponse:
+                       on_text: TextCallback, on_retry: RetryCallback,
+                       required_tool: str | None = None) -> ModelResponse:
         emitted = False
 
         async def request() -> ModelResponse:
@@ -144,6 +146,8 @@ class OpenAIAdapter:
                     "function": {"name": tool["name"], "description": tool["description"],
                                  "parameters": tool["input_schema"]},
                 } for tool in tools]
+                if required_tool and not self.thinking:
+                    params["tool_choice"] = {"type": "function", "function": {"name": required_tool}}
             fragments: dict[int, dict] = {}
             text, reasoning = [], []
             usage = TokenUsage()
@@ -256,33 +260,50 @@ class AnthropicAdapter:
         return {"thinking": {"type": "enabled", "budget_tokens": limit - 1}}
 
     async def generate(self, system: str, messages: list[dict], tools: list[dict], *,
-                       on_text: TextCallback, on_retry: RetryCallback) -> ModelResponse:
+                       on_text: TextCallback, on_retry: RetryCallback,
+                       required_tool: str | None = None) -> ModelResponse:
         emitted = False
 
         async def request() -> ModelResponse:
             nonlocal emitted
             limit = self._output_budget()
+            # A final structured submission can be read as one object. DeepSeek's
+            # streaming tool fragments sometimes fail the SDK's incremental parser.
+            single_response = bool(required_tool and self.deepseek and not self.thinking)
+            if single_response:
+                limit = min(limit, 8192)
             params: dict[str, Any] = {"model": self.model, "system": safe_text(system),
                                      "messages": _safe_json(_anthropic_messages(messages)), "max_tokens": limit}
             params.update(self._thinking_params(limit))
             if tools:
                 params["tools"] = tools
+                if required_tool and params.get("thinking", {}).get("type") not in {"enabled", "adaptive"}:
+                    params["tool_choice"] = {"type": "tool", "name": required_tool}
             stopped = False
             arguments: dict[int, list[str]] = {}
-            async with self.client.messages.stream(**params) as stream:
-                async for event in stream:
-                    if event.type == "message_stop":
-                        stopped = True
-                    if event.type != "content_block_delta":
-                        continue
-                    if event.delta.type == "input_json_delta":
-                        arguments.setdefault(event.index, []).append(event.delta.partial_json)
-                    elif event.delta.type == "text_delta":
-                        value = safe_text(event.delta.text)
-                        if value:
-                            emitted = True
-                            on_text(value)
-                message = await stream.get_final_message()
+            if single_response:
+                message = await self.client.messages.create(**params)
+                stopped = True
+            else:
+                try:
+                    async with self.client.messages.stream(**params) as stream:
+                        async for event in stream:
+                            if event.type == "message_stop":
+                                stopped = True
+                            if event.type != "content_block_delta":
+                                continue
+                            if event.delta.type == "input_json_delta":
+                                arguments.setdefault(event.index, []).append(event.delta.partial_json)
+                            elif event.delta.type == "text_delta":
+                                value = safe_text(event.delta.text)
+                                if value:
+                                    emitted = True
+                                    on_text(value)
+                        message = await stream.get_final_message()
+                except ValueError as exc:
+                    if not str(exc).startswith("Unable to parse tool parameter JSON from model"):
+                        raise
+                    raise InvalidToolStream("The model streamed malformed tool input.") from None
             stop = message.stop_reason
             if not stopped or not stop:
                 raise ModelProtocolError("The Anthropic-compatible stream ended before a finish marker.")
@@ -297,6 +318,8 @@ class AnthropicAdapter:
                 raise ModelProtocolError("The Anthropic-compatible stop reason does not match the tool calls.")
             if early:
                 blocks = [block for block in blocks if block["type"] == "text"]
+            if single_response and text:
+                on_text(safe_text(text))
             return ModelResponse(text, stop, _anthropic_usage(message.usage), calls,
                                  {"role": "assistant", "content": blocks}, early)
 

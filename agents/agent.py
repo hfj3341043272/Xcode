@@ -23,6 +23,26 @@ from .tools import READ_ONLY_TOOLS
 
 
 @dataclass
+class RequestBudget:
+    max_tokens: int | None = None
+    max_requests: int | None = None
+    tokens: int = 0
+    requests: int = 0
+
+    def exceeded(self) -> str | None:
+        if self.max_tokens is not None and self.tokens >= self.max_tokens:
+            return "Evaluation token limit reached."
+        if self.max_requests is not None and self.requests >= self.max_requests:
+            return "Evaluation model request limit reached."
+        return None
+
+    def request(self) -> None:
+        if reason := self.exceeded():
+            raise RuntimeError(reason)
+        self.requests += 1
+
+
+@dataclass
 class Budget:
     max_turns: int | None = None
     max_tokens: int | None = None
@@ -35,9 +55,13 @@ class Budget:
     side_output: int = 0
     additional_input: int = 0
     side_additional_input: int = 0
+    shared: RequestBudget | None = None
+    max_tools: int | None = None
+    tool_calls: int = 0
 
     def __post_init__(self) -> None:
-        if self.max_turns is not None and self.max_turns < 0 or self.max_tokens is not None and self.max_tokens <= 0:
+        if (self.max_turns is not None and self.max_turns < 0
+                or any(limit is not None and limit <= 0 for limit in (self.max_tokens, self.max_tools))):
             raise ValueError("Invalid tool batch or token budget.")
         if self.max_cost is not None and (not math.isfinite(self.max_cost) or self.max_cost <= 0 or self.rates is None):
             raise ValueError("A cost limit requires a positive value and configured token prices.")
@@ -57,11 +81,15 @@ class Budget:
                  + self.additional_input + self.side_additional_input)
         if self.max_tokens is not None and total >= self.max_tokens:
             return "Token limit reached."
+        if self.max_tools is not None and self.tool_calls >= self.max_tools:
+            return "Tool call limit reached."
         if include_turns and self.max_turns is not None and self.turns >= self.max_turns:
             return "Tool batch limit reached."
         return None
 
     def add_usage(self, usage: TokenUsage, *, side: bool = False) -> None:
+        if self.shared is not None:
+            self.shared.tokens += usage.total_input_tokens + usage.output_tokens
         if side:
             self.side_input += usage.input_tokens
             self.side_output += usage.output_tokens
@@ -124,6 +152,8 @@ class Agent:
 
     @contextmanager
     def _trace_request(self, kind: str):
+        if self.budget.shared is not None:
+            self.budget.shared.request()
         request_id = uuid4().hex
         details = {"request_id": request_id, "kind": kind, "tool_batches": self.current_turns,
                    "protocol": self.adapter.protocol, "model": self.adapter.model}
@@ -144,6 +174,11 @@ class Agent:
         finally:
             self._observe({"event": "model_response", "elapsed_seconds": round(monotonic() - started, 3), **details})
 
+    def _retry(self, event: dict, trace: dict) -> None:
+        if self.budget.shared is not None:
+            self.budget.shared.request()
+        self._observe({**event, "request_id": trace["request_id"]})
+
     def _record_usage(self, response: ModelResponse, trace: dict, *, side: bool = False) -> None:
         self.budget.add_usage(response.usage, side=side)
         trace.update(tokens=response.usage.as_dict(), total_input_tokens=response.usage.total_input_tokens,
@@ -157,7 +192,7 @@ class Agent:
         with self._trace_request("side_query") as trace:
             response = await self.adapter.side_query(
                 system, prompt, max_tokens=max_tokens,
-                on_retry=lambda event: self._observe({**event, "request_id": trace["request_id"]}),
+                on_retry=lambda event: self._retry(event, trace),
             )
             self._record_usage(response, trace, side=True)
         return response.text
@@ -201,9 +236,12 @@ class Agent:
         finally:
             self._observe({"event": "explore_finished", "child_agent_session_id": child.session_id, "ok": ok})
 
-    async def run_once(self, prompt: str, *, stop_at_tool_limit: bool = False) -> dict:
+    async def run_once(self, prompt: str, *, stop_at_tool_limit: bool = False,
+                       required_tool: str | None = None) -> dict:
         if self._task is not None:
             raise RuntimeError("This agent is already running.")
+        if required_tool and self.registry.get(required_tool) is None:
+            raise ValueError(f"The required tool is unavailable: {required_tool}")
         self._task = asyncio.current_task()
         self._aborted = False
         text: list[str] = []
@@ -216,7 +254,7 @@ class Agent:
 
         try:
             self.context.add_prompt(safe_text(prompt))
-            stop = await self._run_loop(emit, stop_at_tool_limit=stop_at_tool_limit)
+            stop = await self._run_loop(emit, stop_at_tool_limit=stop_at_tool_limit, required_tool=required_tool)
         except asyncio.CancelledError:
             if not self._aborted:
                 raise
@@ -227,17 +265,21 @@ class Agent:
             "input": self.budget.input_tokens - initial_input, "output": self.budget.output_tokens - initial_output,
         }}
 
-    async def _run_loop(self, emit: TextCallback, *, stop_at_tool_limit: bool) -> str:
+    async def _run_loop(self, emit: TextCallback, *, stop_at_tool_limit: bool,
+                        required_tool: str | None = None) -> str:
         while True:
             if self.budget.exceeded(include_turns=False):
                 return "budget_exceeded"
             await self.context.prepare(self.side_query, self._on_fold)
             if self.budget.exceeded(include_turns=False):
                 return "budget_exceeded"
+            if self.budget.shared is not None and self.budget.shared.exceeded():
+                return "budget_exceeded"
             with self._trace_request("agent_loop") as trace:
                 response = await self.adapter.generate(
                     self.system, self.context.messages, self.registry.schemas(), on_text=emit,
-                    on_retry=lambda event: self._observe({**event, "request_id": trace["request_id"]}),
+                    on_retry=lambda event: self._retry(event, trace),
+                    **({"required_tool": required_tool} if required_tool else {}),
                 )
                 self._record_usage(response, trace)
                 self.context.record_request(response.usage)
@@ -274,12 +316,14 @@ class Agent:
                 elif call.name == "compact_context" and len(calls) != 1:
                     result = ToolResult("Request compact_context separately after receiving this batch's results.", ok=False)
                 else:
+                    self.budget.tool_calls += 1
                     result = await self.executor.execute(call, self.registry)
                 results.append((call, result.text, result.ok))
                 self.context.record_result(call, result.ok)
                 terminal |= result.ok and result.terminal
                 self._observe({"event": "tool_result", "request_id": request_id, "call_id": call.id,
-                               "tool": call.name, "ok": result.ok, "terminal": result.terminal})
+                               "tool": call.name, "ok": result.ok, "terminal": result.terminal,
+                               **({"error_detail": result.text[:1500]} if call.name == "submit_review" and not result.ok else {})})
         finally:
             for call in calls[len(results):]:
                 results.append((call, "Tool execution skipped because the request was interrupted.", False))

@@ -1,0 +1,137 @@
+{
+  "name": "bearcode-skill-development",
+  "kind": "development",
+  "split": "development",
+  "reviews": [
+    {
+      "id": "click-stdin-iterator",
+      "repo": "../../.task_outputs/repo-agent/upstream-click",
+      "base": "cfa6f4ad3e0078db43f866246b483544afa33ed3",
+      "head": "262bdf02288daf9a37b9e815b44acafd62b5c6fe",
+      "source": "https://github.com/pallets/click/issues/2939",
+      "expected": [
+        {
+          "path": "src/click/testing.py",
+          "start_line": 119,
+          "end_line": 125,
+          "side": "new",
+          "any_terms": [
+            "EOFError",
+            "StopIteration",
+            "iterator protocol",
+            "迭代协议",
+            "文件末尾"
+          ],
+          "trigger": "Exhaust sys.stdin using a normal iterator inside a CliRunner command.",
+          "base_behavior": "Iteration stops normally at end of input.",
+          "head_behavior": "_NamedTextIOWrapper.__next__ converts StopIteration to EOFError, aborting the command."
+        }
+      ],
+      "reproduction": {
+        "source": "import sys\nimport click\nfrom click.testing import CliRunner\n@click.command()\ndef cli():\n    for line in sys.stdin:\n        click.echo(line.strip())\nresult = CliRunner().invoke(cli, input='alpha\\n', standalone_mode=False)\ncause = result.exception.__cause__ if result.exception else None\nprint(result.exit_code, type(cause).__name__)",
+        "base_output": "0 NoneType",
+        "head_output": "1 EOFError"
+      }
+    },
+    {
+      "id": "humanize-intword-carry",
+      "repo": "../../.task_outputs/repo-agent/upstream-humanize",
+      "base": "50a413af6b3d3e052f1f631728ecae2267df6523",
+      "head": "38c99686b9c9e211a3e27c5e1ad99bfdc8e82f04",
+      "source": "https://github.com/python-humanize/humanize/pull/346",
+      "expected": [
+        {
+          "path": "src/humanize/number.py",
+          "start_line": 254,
+          "end_line": 260,
+          "side": "new",
+          "any_terms": [
+            "floating",
+            "precision",
+            "rounding",
+            "septillion",
+            "精度",
+            "浮点",
+            "进位"
+          ],
+          "trigger": "Format a number just below 10**24 with default one-place rounding.",
+          "base_behavior": "The rounded mantissa carries to 1.0 septillion.",
+          "head_behavior": "Multiplying by the scale in floating point misses equality with the integer threshold and keeps 1000.0 sextillion."
+        }
+      ],
+      "reproduction": {
+        "source": "import sys\nfrom types import ModuleType\nversion = ModuleType('humanize._version')\nversion.__version__ = '0.0.0'\nsys.modules[version.__name__] = version\nfrom humanize import intword\nprint(intword(10**24 - 10**19))",
+        "base_output": "1.0 septillion",
+        "head_output": "1000.0 sextillion"
+      }
+    },
+    {
+      "id": "click-choice-metavar",
+      "repo": "../../.task_outputs/repo-agent/upstream-click",
+      "base": "d9ff13369ac78d9acff693faa79f26badd566ab3",
+      "head": "09195f6a92972c4e1bbb5493686456e6ba624520",
+      "source": "https://github.com/pallets/click/pull/3578",
+      "expected": [],
+      "reproduction": {
+        "source": "import click\nfrom click.testing import CliRunner\n@click.command()\n@click.argument('method', type=click.Choice(['foo', 'bar']), required=False)\ndef cli(method):\n    click.echo(method)\nrunner = CliRunner()\nhelp_result = runner.invoke(cli, ['--help'])\nselected = runner.invoke(cli, ['foo'])\nprint(help_result.exit_code, '[[foo|bar]]' in help_result.output, selected.exit_code, selected.output.strip())",
+        "base_output": "0 True 0 foo",
+        "head_output": "0 False 0 foo"
+      }
+    },
+    {
+      "id": "humanize-metric-carry",
+      "repo": "../../.task_outputs/repo-agent/upstream-humanize",
+      "base": "984526c02448110a8392dde3f5e26096dfd7c729",
+      "head": "e46732ed235019682b7bfc6c44443e247b332e95",
+      "source": "https://github.com/python-humanize/humanize/pull/359",
+      "expected": [],
+      "reproduction": {
+        "source": "import sys\nfrom types import ModuleType\nversion = ModuleType('humanize._version')\nversion.__version__ = '0.0.0'\nsys.modules[version.__name__] = version\nfrom humanize import metric\nprint(metric(9999), metric(200000))",
+        "base_output": "10.00 k 200 k",
+        "head_output": "10.0 k 200 k"
+      }
+    },
+    {
+      "id": "extract-monotonic-review",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "base": "68a4c96b547378831f4ddffc6a5d1675715422cd",
+      "head": "2af32e1202bd5f47563116cbceea4e6b36814afd",
+      "source": "https://github.com/more-itertools/more-itertools/issues/1273",
+      "focus": "Behavior changes and iterator contracts",
+      "expected": [
+        {
+          "path": "more_itertools/more.py",
+          "start_line": 5261,
+          "end_line": 5265,
+          "any_terms": [
+            "ValueError",
+            "exception",
+            "异常"
+          ],
+          "trigger": "Extract an item from a generator that raises a ValueError subclass while it is advanced.",
+          "base_behavior": "The original extract propagates the exception from the source iterator.",
+          "head_behavior": "The monotonic branch reports a plain ValueError for an invalid index, losing the real cause."
+        }
+      ],
+      "reproduction": {
+        "source": "from inspect import signature\nfrom more_itertools import extract\nclass InputProblem(ValueError):\n    pass\ndef source():\n    yield 'ready'\n    raise InputProblem('item unavailable')\noptions = {'monotonic': True} if 'monotonic' in signature(extract).parameters else {}\ntry:\n    print(list(extract(source(), [1], **options)))\nexcept ValueError as error:\n    print(type(error).__name__, str(error))",
+        "base_output": "InputProblem item unavailable",
+        "head_output": "ValueError Invalid index: 1"
+      }
+    },
+    {
+      "id": "all-unique-review-control",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "base": "0fcdde9cce8bfdc3ba5e84711a990a32b74564a4",
+      "head": "c0ede7fcd50340170bc7f428b7b658f6e767a34c",
+      "source": "https://github.com/more-itertools/more-itertools/pull/1311",
+      "focus": "Behavior changes and iterator contracts",
+      "expected": [],
+      "reproduction": {
+        "source": "from more_itertools import all_unique\nclass CaseFold:\n    def __bool__(self):\n        return False\n    def __call__(self, value):\n        return value.casefold()\nprint(all_unique(['A', 'a']), all_unique(['A', 'a'], key=CaseFold()))",
+        "base_output": "True True",
+        "head_output": "True False"
+      }
+    }
+  ]
+}

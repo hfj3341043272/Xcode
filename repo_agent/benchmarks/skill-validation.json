@@ -1,0 +1,173 @@
+{
+  "name": "bearcode-skill-independent-validation",
+  "kind": "formal",
+  "split": "validation",
+  "reviews": [
+    {
+      "id": "more-value-chain-typeerror",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "base": "d2677e4b3832529a9341472c2c98ba509c48f2b9",
+      "head": "8dbf8ae72386356d1618656c520fac03d1a33b21",
+      "source": "https://github.com/more-itertools/more-itertools/pull/1251",
+      "focus": "Correctness, supported boundaries, and public iterator contracts",
+      "expected": [
+        {
+          "path": "more_itertools/more.py",
+          "start_line": 3589,
+          "end_line": 3592,
+          "required_term_groups": [
+            ["TypeError", "类型异常"],
+            ["__next__", "after yield", "yields", "partial", "mid-iteration", "during iteration", "迭代过程中", "迭代期间", "先产出"],
+            ["swallow", "mask", "suppress", "catch", "fallback", "falls back", "propagat", "吞掉", "捕获", "掩盖", "传播"]
+          ],
+          "trigger": "Iterate a generator that returns one item and then raises TypeError.",
+          "base_behavior": "The new API is absent. The generator's TypeError should propagate during iteration.",
+          "head_behavior": "The API returns the generator as an item after its first value, masking the TypeError."
+        }
+      ],
+      "reproduction": {
+        "source": "import more_itertools as mi\ndef source():\n    yield 1\n    raise TypeError('iterator failed')\nif not hasattr(mi, 'value_chain'):\n    print('absent')\nelse:\n    result = mi.value_chain(source())\n    first = next(result)\n    try:\n        print(first, type(next(result)).__name__)\n    except TypeError:\n        print(first, 'TypeError')",
+        "base_output": "absent",
+        "head_output": "1 generator"
+      }
+    },
+    {
+      "id": "more-seekable-zero-cache",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "base": "88841e9f83ea523ccb1076f0eff10a23a4e24c70",
+      "head": "a50ab3eebb18fb90a9bb1dce149b4d1fa60952d6",
+      "source": "https://github.com/more-itertools/more-itertools/pull/1269",
+      "focus": "Correctness, supported boundaries, and public iterator contracts",
+      "expected": [
+        {
+          "path": "more_itertools/more.py",
+          "start_line": 2619,
+          "end_line": 2637,
+          "required_term_groups": [
+            ["maxlen=0", "maxlen = 0", "maxlen of 0", "maxlen of zero", "zero-cache", "zero-length", "zero capacity", "no cache", "缓存长度为 0", "缓存容量为零", "不缓存"],
+            ["peek"],
+            ["consum", "discard", "drop", "miss", "skip", "loses", "lost", "消耗", "丢失", "夺走", "跳过"]
+          ],
+          "trigger": "Peek before calling next() on seekable([1, 2], maxlen=0).",
+          "base_behavior": "The iterator supports next() without skipping the first element. The new peek method is absent.",
+          "head_behavior": "peek() reports 1 and consumes it, so next() returns 2."
+        }
+      ],
+      "reproduction": {
+        "source": "from more_itertools import seekable\nitems = seekable([1, 2], maxlen=0)\nif hasattr(items, 'peek'):\n    print(items.peek(), next(items))\nelse:\n    print('no peek', next(items))",
+        "base_output": "no peek 1",
+        "head_output": "1 2"
+      }
+    },
+    {
+      "id": "more-only-falsey-exception",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "base": "696b2db0fae496dd67cd331f21d0c6e546889228",
+      "head": "5c4d991783f65e031af28ae709501ac5aca5bc3f",
+      "source": "https://github.com/more-itertools/more-itertools/pull/1279",
+      "focus": "Correctness, supported boundaries, and public iterator contracts",
+      "expected": [
+        {
+          "path": "more_itertools/more.py",
+          "start_line": 2427,
+          "end_line": 2433,
+          "required_term_groups": [
+            ["too_long"],
+            ["false", "falsy", "__bool__", "__len__", "布尔值为假", "假值"],
+            ["ValueError"]
+          ],
+          "trigger": "Pass a falsey custom exception as too_long when only() sees two items.",
+          "base_behavior": "The new API is absent. Its contract promises the provided exception for two items.",
+          "head_behavior": "Boolean fallback discards the supplied exception and raises ValueError."
+        }
+      ],
+      "reproduction": {
+        "source": "import more_itertools as mi\nclass FalseyError(Exception):\n    def __bool__(self):\n        return False\nif not hasattr(mi, 'only'):\n    print('absent')\nelse:\n    try:\n        mi.only([1, 2], too_long=FalseyError())\n    except Exception as error:\n        print(type(error).__name__)",
+        "base_output": "absent",
+        "head_output": "ValueError"
+      }
+    },
+    {
+      "id": "more-numeric-range-overflow",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "base": "da37f9de442b69fbcaa9f54fb042c2a6999473a6",
+      "head": "069b30002a985c02f1ab18409290a699fd649376",
+      "source": "https://github.com/more-itertools/more-itertools/pull/1345",
+      "focus": "Correctness, supported boundaries, and public iterator contracts",
+      "expected": [
+        {
+          "path": "more_itertools/more.py",
+          "start_line": 2348,
+          "end_line": 2388,
+          "required_term_groups": [
+            ["OverflowError", "overflow", "溢出"],
+            ["sys.maxsize", "Py_ssize_t", "huge", "large range", "oversized", "超大", "极大", "平台上限"]
+          ],
+          "trigger": "Compare two distinct equal numeric_range objects or hash one with more elements than sys.maxsize.",
+          "base_behavior": "Equality and hashing complete for the large range.",
+          "head_behavior": "The new call to len() raises OverflowError in equality and hashing."
+        }
+      ],
+      "reproduction": {
+        "source": "import sys\nfrom more_itertools import numeric_range\nleft, right = (numeric_range(sys.maxsize + 2) for _ in range(2))\nfor name, check in [('equal', lambda: left == right), ('hash', lambda: isinstance(hash(left), int))]:\n    try:\n        print(name, check())\n    except OverflowError:\n        print(name, 'OverflowError')",
+        "base_output": "equal True\nhash True",
+        "head_output": "equal OverflowError\nhash OverflowError"
+      }
+    },
+    {
+      "id": "more-peekable-forward-slice-overread",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "base": "2f49bf852aeee115d55a4411170752a1abb2c8f4",
+      "head": "86c2172b2c3c6bfc0463dda18419ce024ba871cf",
+      "source": "https://github.com/more-itertools/more-itertools/commit/86c2172b2c3c6bfc0463dda18419ce024ba871cf",
+      "focus": "Correctness, supported boundaries, and public iterator contracts",
+      "expected": [
+        {
+          "path": "more_itertools/more.py",
+          "start_line": 273,
+          "end_line": 277,
+          "required_term_groups": [
+            ["forward", "positive step", "positive-step", "[:2]", "[:n]", "stop index", "exclusive stop", "正向", "正步长", "上界不包含"],
+            ["over-read", "overread", "extra", "one more", "unnecessary", "consumes past", "reads past", "多读", "额外", "越过", "过度消耗"]
+          ],
+          "trigger": "Slice peekable(source)[:2] where source logs each item read.",
+          "base_behavior": "Return items 0 and 1 after two reads.",
+          "head_behavior": "Return the same items after three reads because the stop index is over-read."
+        }
+      ],
+      "reproduction": {
+        "source": "import ast\nfrom collections import deque\nfrom itertools import islice\nfrom pathlib import Path\nfrom sys import maxsize\n_marker = object()\nclasses = ast.parse(Path('more_itertools/more.py').read_text(encoding='utf-8')).body\npeekable_class = next(node for node in classes if isinstance(node, ast.ClassDef) and node.name == 'peekable')\nexec(compile(ast.Module(body=[peekable_class], type_ignores=[]), 'peekable', 'exec'))\nreads = []\ndef source():\n    for item in range(5):\n        reads.append(item)\n        yield item\nprint(peekable(source())[:2], reads)",
+        "base_output": "[0, 1] [0, 1]",
+        "head_output": "[0, 1] [0, 1, 2]"
+      }
+    },
+    {
+      "id": "click-path-type-control",
+      "repo": "../../.task_outputs/repo-agent/upstream-click",
+      "base": "7944461a80b780d060899c8835acab3c273a04a6",
+      "head": "22177f857a34e3c35ba957553853a37f23feb37e",
+      "source": "https://github.com/pallets/click/commit/22177f857a34e3c35ba957553853a37f23feb37e",
+      "focus": "Runtime regressions and compatibility of existing path conversions",
+      "expected": [],
+      "reproduction": {
+        "source": "import click\nfrom pathlib import Path\nfor path_type in (str, bytes, Path):\n    result = click.Path(path_type=path_type).convert('fixture.txt', None, None)\n    print(isinstance(result, path_type), result == (b'fixture.txt' if path_type is bytes else path_type('fixture.txt')))",
+        "base_output": "True True\nTrue True\nTrue True",
+        "head_output": "True True\nTrue True\nTrue True"
+      }
+    },
+    {
+      "id": "humanize-lazy-math-control",
+      "repo": "../../.task_outputs/repo-agent/upstream-humanize",
+      "base": "3201e702ed7eae506f793fad0aec204f387aeb4c",
+      "head": "2ad3641f824e80cc9db4dec87de16e04b8d75ada",
+      "source": "https://github.com/python-humanize/humanize/pull/397",
+      "focus": "Runtime regressions in existing file-size formatting",
+      "expected": [],
+      "reproduction": {
+        "source": "import sys\nfrom types import ModuleType\nversion = ModuleType('humanize._version')\nversion.__version__ = '0.0.0'\nsys.modules[version.__name__] = version\nfrom humanize import naturalsize\nfor amount in (1, 1200, 1500000, -1200):\n    print(naturalsize(amount))",
+        "base_output": "1 Byte\n1.2 kB\n1.5 MB\n-1.2 kB",
+        "head_output": "1 Byte\n1.2 kB\n1.5 MB\n-1.2 kB"
+      }
+    }
+  ]
+}

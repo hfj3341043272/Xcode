@@ -15,7 +15,7 @@ from agents.tools import file_registry
 from .review import read_review
 from .runtime import Model, Run, model_failure, provider_error
 from .sandbox import PytestRunner, test_file
-from .workspace import Repository, RepositoryError
+from .workspace import Repository, RepositoryError, relative_path
 
 
 @dataclass(frozen=True)
@@ -94,7 +94,34 @@ def fix_from_review(path: Path, finding_id: str) -> tuple[Repository, str, str, 
         f"{finding['title']}\nLocation: {finding['path']}:{finding['line']} ({finding['side']})\n"
         f"Evidence: {finding['evidence']}\nImpact: {finding['impact']}"
     )
-    return repo, repo.commit(report["head"]), issue, {"review_run_id": report["run_id"], "finding_id": finding_id}
+    if behavior := finding.get("behavior"):
+        issue += (f"\nTrigger: {behavior['trigger']}\nExpected base behavior: {behavior['old_behavior']}"
+                  f"\nObserved head behavior: {behavior['new_behavior']}")
+    if references := finding.get("related_source"):
+        issue += "\nInvestigated callers: " + ", ".join(
+            f"{reference['path']}:{reference['line']} ({reference['side']})" for reference in references
+        )
+    if report.get("merge_base"):
+        path = relative_path(finding["path"])
+        old_path = None
+        for change in report.get("changes", []):
+            if change.get("old_path") == path or change.get("new_path") == path:
+                path = relative_path(change.get("new_path") or path)
+                old_path = relative_path(change["old_path"]) if change.get("old_path") else None
+                break
+        diff = repo.diff(repo.commit(report["merge_base"]), repo.commit(report["head"]), path, old_path=old_path)
+        if diff:
+            issue += "\nRelevant repository diff:\n" + diff[:4000]
+    check = report.get("behavior_checks", {}).get(finding.get("behavior_check"))
+    if check:
+        provenance = check.get("test_node") or check.get("source", "")[:1800]
+        issue += f"\nReproduction evidence:\n{provenance}"
+        for side, result in check["observations"].items():
+            issue += f"\n{side} ({result['outcome']}): {result['output'][-700:]}"
+    source = {"review_run_id": report["run_id"], "finding_id": finding_id}
+    if finding.get("behavior_check"):
+        source["behavior_check"] = finding["behavior_check"]
+    return repo, repo.commit(report["head"]), issue, source
 
 
 async def fix(

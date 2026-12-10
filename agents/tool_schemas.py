@@ -64,11 +64,15 @@ class ReviewDiffArgs(ToolArgs):
     context_lines: int = Field(3, ge=0, le=40, description="Lines to show around each diff hunk or requested source line.")
     source_line: Positive | None = Field(None, description="Read source near this line on the selected side.")
     side: Literal["old", "new"] = Field("new", description="Source revision to read when source_line is set.")
+    definition: bool = Field(False, description="Read the enclosing Python function or class instead of a line window.")
+    callers: bool = Field(False, description="Find candidate call sites for the Python definition.")
 
     @model_validator(mode="after")
     def check_source_window(self) -> ReviewDiffArgs:
         if self.source_line is not None and (self.path is None or self.offset != 0):
-            raise ValueError("source_line requires a changed file path and offset 0.")
+            raise ValueError("source_line requires a file path and offset 0.")
+        if (self.definition or self.callers) and self.source_line is None:
+            raise ValueError("Definition and caller investigation require source_line.")
         return self
 
 

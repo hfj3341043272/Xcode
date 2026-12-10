@@ -12,10 +12,14 @@ BearCode 是一个仓库级代码审查与缺陷修复 Harness。给它两个 Gi
 if (-not (Test-Path .venv)) { python -m venv .venv }
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-.\run.cmd --help
+.\run.cmd
 ~~~
 
 编辑 `.env`，填写供应商提供的 `MODEL` 和 `APIKEY`。`API_PROTOCOL` 接受 `anthropic` 或 `openai`，`API` 指向对应的兼容接口。也可以使用 `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` 或 `OPENAI_API_KEY` / `OPENAI_BASE_URL`。现有虚拟环境可直接安装依赖。
+
+进入终端后，在 `BearCode ❯` 处输入 `1` 审查改动、`2` 修复缺陷、`3` 做单题评测或 `4` 生成本地示例。任务结束会显示报告或补丁路径并返回菜单输入。用 `/help` 重新显示菜单，用 `0` 或 `exit` 退出。
+
+只想熟悉界面时，选 `4` 生成示例。示例生成只使用本地 Git。随后选 `3` 可从生成的清单中选一题调用模型。Linux 上用 `python -m repo_agent` 打开同一界面。用 `.\run.cmd --help` 查看适合脚本调用的子命令。
 
 ### 跑一遍 Review 和 Fix
 
@@ -28,7 +32,7 @@ $cases = .\run.cmd demo
 
 `demo` 会创建小型 Git 仓库，包含一条旧命令失效的改动、一个正确保留兼容性的对照及一个修复任务。默认产物位于 `.task_outputs/repo-agent/`。评测目录中的 `evaluation.json` 记录逐题结果和汇总指标。
 
-需要缩小评测范围时，用 `--case` 指定题目 ID，用 `--review-group` 指定 Review 的 Skill 组。两个参数均可重复传入。报告会记录实际使用的组和计划运行次数。
+需要缩小评测范围时，用 `--case` 指定题目 ID，用 `--review-group` 指定 Review 的 Skill 组。两个参数均可重复传入。`--repeat` 重复每组案例。评测报告含逐次结果和计划运行次数。对照不同运行时可使用 `compare-evals`，它会核对冻结输入、模型和预算设置。
 
 ### 审查两个 Git 版本
 
@@ -38,7 +42,13 @@ $cases = .\run.cmd demo
 
 Review 比较两个版本的共同祖先与 Head，标注旧侧和新侧的行号。模型通过 `submit_review` 提交，宿主校验文件、行号、覆盖度和重复发现，再生成 `review.json`、`review.md`。只读 Explore 可单独追查调用方。用 `--no-explore` 关闭 Explore，用 `--no-skill` 运行无清单的 Review。
 
-Review 优先展示实现文件的差异。模型可扩展 `review_diff` 的 `context_lines`，也可用 `source_line` 和 `side` 查看指定行附近的旧版或新版源码。较长的 Diff 按实际返回的数据分页，读取完整差异后计入覆盖。收尾预留一批定向查证和一批提交，查证结果可以直接用于提交。
+Review 优先展示实现文件的差异，并保留重命名文件的新旧路径。模型可用 `review_diff` 的 `source_line` 和 `side` 查看旧版或新版源码。加 `definition` 会读取所在的 Python 函数或类，加 `callers` 会返回待核对的调用位置。报告的 `context_assessment` 记录已返回的源码、实际读取过的调用方和证据缺口。较长的 Diff 按实际返回的数据分页。提交失败时可用剩余批次按校验反馈修正。
+
+审查和评测都可以用 `--review-image bear-pytest` 开启 `compare_behavior`。镜像须在本地准备好，并包含示例所需的 Python 依赖。工具接受一段 Python 示例或一个已有 pytest 测试节点，用只读、禁网的 Git 快照对比两版结果。`review.json` 的 `behavior_checks` 保存结果，Finding 可通过 `behavior_check` 引用。
+
+单次 Review 默认用独立验证器复核候选发现。它最多使用一次附加模型请求，记录确认、拒绝、重复或证据不足。待核实的候选保存在 `unconfirmed_findings`，证据不足的报告记为 `partial`。Fix 可以通过已确认的发现接收触发条件、相关源码位置和复现结果。`eval --verify-findings` 会为选中的所有组使用相同的验证机制。
+
+`trace.jsonl` 的 `tool_evidence` 记录 Diff 页、读取的源码行、旧版／新版及搜索命中位置。长结果使用 `preview` 标记，区分完整返回与预览。Review 的取证复核使用当前未读差异和最近被拒绝的锚点，已覆盖且无待修正锚点时可以直接进入提交阶段。`behavior` 保存触发输入与旧／新行为，宿主检查的是证据位置、结构和覆盖。
 
 ### 修复并验证
 
@@ -67,19 +77,44 @@ docker run --rm bearcode-harness --help
 | [agents/tool_schemas.py](agents/tool_schemas.py) 与 [agents/tool_registry.py](agents/tool_registry.py) | 以 Pydantic 参数类生成协议 Schema，注册每个任务可用的工具 |
 | [agents/tool_executor.py](agents/tool_executor.py) 与 [agents/permissions.py](agents/permissions.py) | 验参、授权、调用 Handler，向模型返回结果或错误 |
 | [agents/context.py](agents/context.py) | 裁剪旧工具结果，保留任务约束、最近完整工具批次和未解决错误 |
+| [repo_agent/investigation.py](repo_agent/investigation.py) 与 [repo_agent/finding_verifier.py](repo_agent/finding_verifier.py) | Python 定义与调用候选检索、逐条复核 Finding |
 | [repo_agent/workspace.py](repo_agent/workspace.py) 与 [repo_agent/sandbox.py](repo_agent/sandbox.py) | Git 快照、补丁应用与 Docker 测试 |
 
 工具结果超过 30 KiB 时保存在任务的 `tool-results/`，回复中提供预览和读取位置。上下文折叠可通过 `--fold-memory-mode` 选择 `single_json` 或 `three_parallel`，分别使用一次请求或三个并行辅助请求生成事件、工作和工具记忆。
 
-`--max-turns` 限制工具批次，`--timeout` 限制模型任务时间。`--max-tokens` 按已收到的用量统计在请求间执行。`--max-cost` 使用 `.env` 中成对设置的每百万 Token 价格估算费用，当前请求的实际用量以供应商返回为准。`trace.jsonl` 用 `run_id`、`agent_session_id`、`request_id`、`call_id` 关联模型请求、重试、工具调用、测试阶段和结束状态。
+`--max-turns` 限制工具批次，`--max-tools` 限制单题实际调用的工具数，`--timeout` 限制模型任务时间。`--max-tokens` 和 `--max-cost` 根据供应商已返回的用量在请求间检查。评测可用 `--total-requests` 限制整轮模型请求次数，包括复核和重试。`--total-tokens` 在整轮已计量用量达到阈值后停发新请求。`trace.jsonl` 用 `run_id`、`agent_session_id`、`request_id`、`call_id` 关联模型请求、重试、工具调用、测试阶段和结束状态。
 
 ## Review Skill 演化
 
-维护者可以把完成的 Review 和实际反馈交给 `feedback`。Extractor 引用维护者原话作为依据，Maintainer 只为当前清单建议新增条目。生成 `candidate-skill.md`、`skill.diff` 和 `candidate.json` 后，可用独立案例对照评测。显式执行 `publish` 时检查候选与当前清单的哈希，并备份旧版本。下一次 Review 加载已发布的清单。
+维护者可以把 Review 报告和确认过的反馈交给 `feedback`。漏报可填改动文件与行号，也可从开发评测里选出漏掉的标注。误报与纠正关联已有 `--finding`，通用建议使用默认的 `reusable_guidance`。反馈记录包括维护者原话、旧版／新版证据、已返回的取证范围与超时信息。`--expected-behavior` 和 `--observed-behavior` 可分别记录正确行为与实际表现。
 
 ~~~powershell
-.\run.cmd feedback --review PATH_TO_REVIEW_JSON --finding R001 --note "审查命令变更时检查旧别名是否仍生效"
-.\run.cmd publish --candidate PATH_TO_CANDIDATE_DIR --skill .bear/skills/code_review/SKILL.md
+$candidate = .\run.cmd feedback --review PATH_TO_REVIEW_JSON --type missed_defect --path commands.py --line 2 --note "旧退出命令原先可用，改动后被遗漏"
+~~~
+
+完成开发评测后，可用 `feedback --evaluation DEVELOPMENT_RUN_DIR --case CASE_ID --group baseline --type missed_defect --expected-index 0 --note "..."` 引用已确认漏掉的标注。Extractor 提取触发条件、检查动作、验证步骤及可能根因。Generalizer 规整候选的适用范围、证据要求和排除条件。Maintainer 可新增、修订、合并、废弃规则，或记录需人工判断的冲突。
+
+候选目录包含 `feedback.json`、`candidate-skill.md`、`skill.diff` 和 `candidate.json`。用 `skill-rules` 查看规则 ID。用 `--rule` 提交人工规则，搭配 `--refine RULE_ID` 修订、重复传入 `--merge RULE_ID` 合并，或用 `--retire RULE_ID` 废弃。修订和合并保留目标规则 ID。Review 加载核心清单及命中任务范围的专项规则，报告和 `usage.jsonl` 保存加载原因和 Finding 引用。
+
+评测会汇总每条专项规则的加载、引用、匹配、未匹配和独立复核结果。规则的提示词开销按文本长度估计，供应商返回的用量记录在整次任务里。维护者可直接记录确认结论，反馈会关联当时的 Skill 哈希和规则 ID。
+
+~~~powershell
+.\run.cmd feedback --review PATH_TO_REVIEW_JSON --type confirmed_finding --finding R001 --note "已复核，旧退出命令在这个提交被移除"
+~~~
+
+三份清单都只包含 Review 题。开发集 6 题用于诊断和提取规则，验证集 7 题用于候选检查，留出集 4 题用于最终验收。集合的 Git Head 分离。可先传 `--case` 做定向评测，再准备发布所需的完整对照。
+
+~~~powershell
+.\run.cmd eval --cases repo_agent/benchmarks/skill-development.json --review-group baseline --review-group evolved --verify-findings --review-image bear-pytest --evolved-skill (Join-Path $candidate 'candidate-skill.md')
+.\run.cmd eval --cases repo_agent/benchmarks/skill-validation.json --review-group baseline --review-group evolved --verify-findings --review-image bear-pytest --evolved-skill (Join-Path $candidate 'candidate-skill.md')
+.\run.cmd eval --cases repo_agent/benchmarks/skill-holdout.json --review-group baseline --review-group evolved --verify-findings --review-image bear-pytest --evolved-skill (Join-Path $candidate 'candidate-skill.md')
+~~~
+
+把评测输出目录交给 `publish`。标有 `validation` 的评测需要配对的 `holdout` 结果，两轮都运行完整清单。发布检查冻结输入和哈希、逐题完整性、开发目标改善、验证与留出集的关键命中及干净案例误报。使用 `--check` 可生成 `assessment.json` 供人工确认。人工发布会写入 `publication.json`。发布与回滚都会备份当前版本，备份文件名包含版本哈希的前 12 位。
+
+~~~powershell
+.\run.cmd publish --candidate $candidate --skill .bear/skills/code_review/SKILL.md --development DEVELOPMENT_RUN_DIR --validation VALIDATION_RUN_DIR --holdout HOLDOUT_RUN_DIR --check
+.\run.cmd rollback-skill --skill .bear/skills/code_review/SKILL.md --to BACKUP_HASH
 ~~~
 
 重构验收时，固定 Click、humanize 的 Git 提交、Skill 快照和可见／留出测试后，实测产出 12/12 份完整 Review，命中 3/6 次标注回归，4/4 项 Fix 通过独立验收。复现命令、历史对照和本轮审查复盘见 [项目评测](项目评测.md)。

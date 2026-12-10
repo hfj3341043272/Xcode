@@ -56,6 +56,45 @@ class PytestRunner:
             return {"executor": "docker", "image_id": self.image, "timeout_seconds": self.timeout}
         return {"executor": "local", "python": sys.version.split()[0], "timeout_seconds": self.timeout}
 
+    def _docker(self, name: str, workspace: Path) -> list[str]:
+        return [
+            "docker", "run", "--rm", "--name", name, "--pull=never", "--network=none",
+            "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+            "--memory=1g", "--cpus=1", "--pids-limit=128", "--user=65534:65534",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m", "--workdir", "/workspace",
+            "--env", "PYTHONDONTWRITEBYTECODE=1",
+            "--mount", f"type=bind,source={workspace},target=/workspace,readonly",
+        ]
+
+    async def run_probe(self, workspace: Path, source: str) -> dict:
+        if not self.image:
+            raise ValueError("Review probes require a Docker image.")
+        name = "bear-review-" + uuid4().hex
+        command = [
+            *self._docker(name, workspace), "--env", "PYTHONPATH=/workspace:/workspace/src",
+            "--env", "PYTHONHASHSEED=0", "--entrypoint", "python", self.image, "-c", source,
+        ]
+        outcome, code, output = await _capture(command, workspace, subprocess_environment(), self.timeout, name)
+        if code in {125, 126, 127}:
+            outcome = "error"
+            await _remove_container(name)
+        shortened = len(output) > 3000
+        return {"outcome": outcome, "exit_code": code, "shortened": shortened,
+                "output": output[:1500] + "\n[...shortened...]\n" + output[-1500:] if shortened else output}
+
+    async def probe_test(self, workspace: Path, node: str) -> dict:
+        if not self.image:
+            raise ValueError("Review tests require a Docker image.")
+        if not (workspace / test_file(node)).is_file():
+            return {"outcome": "missing", "exit_code": None, "shortened": False,
+                    "output": "The test file is absent on this revision."}
+        with TemporaryDirectory(prefix="bear-review-test-") as temporary:
+            log = Path(temporary) / "test.log"
+            result = await self.run(workspace, node, log)
+            output = log.read_text(encoding="utf-8")
+        return {"outcome": result.outcome, "exit_code": result.return_code,
+                "shortened": len(output) > 3000, "output": output[-3000:]}
+
     async def run(self, workspace: Path, node: str, log: Path) -> TestResult:
         test_file(node)
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -74,44 +113,48 @@ class PytestRunner:
                     evidence.chmod(0o777)
                 name = "bear-test-" + uuid4().hex
                 command = [
-                    "docker", "run", "--rm", "--name", name, "--pull=never", "--network=none",
-                    "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                    "--memory=1g", "--cpus=1", "--pids-limit=128", "--user=65534:65534",
-                    "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m", "--workdir", "/workspace",
-                    "--env", "PYTHONDONTWRITEBYTECODE=1", "--env", "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
-                    "--mount", f"type=bind,source={workspace},target=/workspace,readonly",
+                    *self._docker(name, workspace), "--env", "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
+                    "--env", "PYTHONPATH=/workspace:/workspace/src",
                     "--mount", f"type=bind,source={evidence},target=/evidence",
                     "--entrypoint", "python", self.image, *pytest_args, "--junitxml=/evidence/pytest.xml", "--", node,
                 ]
             else:
                 command = [sys.executable, *pytest_args, f"--junitxml={xml}", "--", node]
-            process = None
-            try:
-                process = await asyncio.create_subprocess_exec(
-                    *command, cwd=workspace, env=env, stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-                    **({"start_new_session": True} if os.name != "nt" else {}),
-                )
-                assert process.stdout is not None
-                output, code = await asyncio.wait_for(
-                    asyncio.gather(bounded_output(process.stdout), process.wait()), self.timeout,
-                )
+            outcome, code, output = await _capture(command, workspace, env, self.timeout, name)
+            if code is not None:
                 outcome = _pytest_outcome(xml, code)
-            except asyncio.TimeoutError:
-                outcome, output = "timeout", f"pytest exceeded {self.timeout} seconds."
-                if process:
-                    await stop_subprocess(process)
-            except asyncio.CancelledError:
-                if process:
-                    await stop_subprocess(process)
-                raise
-            except OSError as exc:
-                output = f"Could not run pytest: {exc}"
-            finally:
-                if name and outcome in {"error", "timeout"}:
+                if name and outcome == "error":
                     await _remove_container(name)
         log.write_text(output, encoding="utf-8")
         return TestResult(node, outcome, code, str(log))
+
+
+async def _capture(command: list[str], workspace: Path, env: dict, timeout: int,
+                   container: str | None) -> tuple[str, int | None, str]:
+    process = None
+    completed = False
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command, cwd=workspace, env=env, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            **({"start_new_session": True} if os.name != "nt" else {}),
+        )
+        assert process.stdout is not None
+        output, code = await asyncio.wait_for(
+            asyncio.gather(bounded_output(process.stdout), process.wait()), timeout,
+        )
+        completed = True
+        return "completed", code, output
+    except asyncio.TimeoutError:
+        return "timeout", None, f"Process exceeded {timeout} seconds."
+    except OSError as exc:
+        return "error", None, f"Could not run process: {exc}"
+    finally:
+        if not completed:
+            if process and process.returncode is None:
+                await stop_subprocess(process)
+            if container:
+                await _remove_container(container)
 
 
 async def _remove_container(name: str) -> None:

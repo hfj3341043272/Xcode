@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .frontmatter import parse_frontmatter
+from .skill_evolution import RULE_CATEGORIES, _RULE_MARKER, _RULE_SECTION, checklist_rules
 
 
 @dataclass(frozen=True)
@@ -64,5 +65,45 @@ def resolve_skill_prompt(skill: SkillDefinition, args: object) -> str:
     return re.sub(
         r"\$ARGUMENTS|\$\{ARGUMENTS\}|\$\{CLAUDE_SKILL_DIR\}",
         lambda match: skill.skill_dir if match.group().endswith("SKILL_DIR}") else str(args if args is not None else ""),
-        skill.prompt_template,
+        "\n".join(_RULE_MARKER.sub("", line) for line in skill.prompt_template.split("\n")),
     )
+
+
+_REVIEW_SIGNALS = {
+    "compatibility": ("compatib", "public api", "alias", "deprecated", "default", "兼容", "接口", "别名"),
+    "shared_contract": ("protocol", "__next__", "__iter__", "iterator", "caller", "shared", "调用方", "迭代", "协议"),
+    "numeric_boundary": ("round", "precision", "threshold", "overflow", "maxsize", "decimal", "精度", "舍入", "数值"),
+    "lifecycle": ("except", "finally", "cleanup", "resource", "close(", "异常", "资源", "回收"),
+    "concurrency": ("async", "await", "thread", "cancel", "lock(", "并发", "异步", "取消"),
+    "data_consistency": ("transaction", "rollback", "commit(", "cache", "inventory", "事务", "库存", "一致"),
+}
+
+
+def route_review_skill(skill: SkillDefinition, focus: str, change_text: str) -> tuple[str, list[dict]]:
+    core, section, specialized = skill.prompt_template.partition(_RULE_SECTION)
+    core = core.split("\n## Evolution Notes\n", 1)[0].rstrip()
+    if not section:
+        return resolve_skill_prompt(replace(skill, prompt_template=core), focus), []
+
+    evidence = (focus + "\n" + change_text).casefold()
+    declared = (skill.when_to_use or "").casefold()
+    scope = {category for category, terms in _REVIEW_SIGNALS.items() if any(term in declared for term in terms)}
+    headings = {heading: key for key, heading in RULE_CATEGORIES.items()}
+    if end := re.search(r"^##\s", specialized, re.MULTILINE):
+        following = specialized[end.start():].split("## Evolution Notes", 1)[0]
+        if following.strip():
+            core += "\n\n" + following.strip()
+        specialized = specialized[:end.start()]
+    selected = []
+    for part in re.split(r"^###[ \t]+", specialized, flags=re.MULTILINE):
+        heading, _, body = part.partition("\n")
+        category = headings.get(heading.strip(), "other")
+        signals = [term for term in _REVIEW_SIGNALS.get(category, ()) if term in evidence]
+        if category != "other" and (not signals or (scope and category not in scope)):
+            continue
+        for rule in checklist_rules(body if heading.strip() in headings else part):
+            selected.append({**rule, "category": category, "signals": signals or ["core guidance"]})
+    guidance = "\n".join(f"- [{rule['id']}] {rule['text']}" for rule in selected)
+    if guidance:
+        core += "\n\nReview rules matched to this task. Cite a rule ID only if it guided a finding.\n" + guidance
+    return resolve_skill_prompt(replace(skill, prompt_template=core), focus), selected
