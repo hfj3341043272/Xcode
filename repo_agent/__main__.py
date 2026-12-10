@@ -7,15 +7,18 @@ import json
 from pathlib import Path
 import sys
 
+from agents.agent import RequestBudget
 from agents.skill_evolution import RULE_CATEGORIES, checklist_rules
 
 from .demo import build_demo
 from .evaluation import REVIEW_GROUPS, compare_evaluations, evaluate, resume_evaluation, validate_manifest
 from .feedback import FEEDBACK_TYPES, FeedbackAnchor, evolve_feedback, feedback_from_evaluation, propose, publish, rollback
 from .fix import TestPlan, fix, fix_from_review
-from .review import DEFAULT_SKILL, review
+from .review import DEFAULT_SKILL, read_review, review
+from .review_judge import judge_directory
 from .runtime import Model
 from .sandbox import PytestRunner
+from .test_preparation import prepare_tests
 from .workspace import Repository, RepositoryError
 
 
@@ -44,6 +47,7 @@ def _model(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-cost", type=float, help="Stop at this estimated USD budget with token rates configured")
     parser.add_argument("--fold-memory-mode", choices=("single_json", "three_parallel"), default="single_json")
     parser.add_argument("--thinking", action="store_true", help="Request native thinking for a supported model")
+    parser.add_argument("--record-snapshots", action="store_true", help="Save redacted model requests and responses locally")
 
 
 def _testing(parser: argparse.ArgumentParser, *, required: bool = False) -> None:
@@ -89,8 +93,11 @@ def _parser() -> argparse.ArgumentParser:
     fix_parser.add_argument("--repo", type=Path)
     fix_parser.add_argument("--commit")
     fix_parser.add_argument("--finding")
-    fix_parser.add_argument("--fail-to-pass", action="append", required=True, metavar="PYTEST_NODE")
-    fix_parser.add_argument("--pass-to-pass", action="append", required=True, metavar="PYTEST_NODE")
+    fix_parser.add_argument("--fail-to-pass", action="append", metavar="PYTEST_NODE")
+    fix_parser.add_argument("--pass-to-pass", action="append", metavar="PYTEST_NODE")
+    fix_parser.add_argument("--auto-tests", action="store_true", help="Discover and freeze verified acceptance tests in Docker")
+    fix_parser.add_argument("--base", help="Known-good revision for automatic test preparation")
+    fix_parser.add_argument("--expected-behavior", help="Developer-confirmed contract for an issue without a known good revision")
     fix_parser.add_argument("--test-patch", type=Path, help="Caller-supplied tests applied only in verification copies")
 
     feedback = commands.add_parser("feedback", help="Record a candidate checklist rule from maintainer feedback")
@@ -149,6 +156,7 @@ def _parser() -> argparse.ArgumentParser:
     benchmark.add_argument("--repeat", type=_positive, default=1, help="Repeat every selected case and group")
     benchmark.add_argument("--total-tokens", type=_positive, help="Stop new model calls at this metered token total")
     benchmark.add_argument("--total-requests", type=_positive, help="Maximum model requests across all cases and groups")
+    benchmark.add_argument("--auto-tests", action="store_true", help="Derive Fix acceptance tests while keeping hidden grading fixed")
 
     resume = commands.add_parser("resume", help="Continue an evaluation with its frozen inputs")
     resume.add_argument("run", type=Path)
@@ -157,6 +165,16 @@ def _parser() -> argparse.ArgumentParser:
     compare.add_argument("baseline", type=Path)
     compare.add_argument("candidate", type=Path)
     _output(compare)
+
+    judge = commands.add_parser("judge", help="Independently score findings in a saved evaluation or historical comparison")
+    _output(judge)
+    judge.add_argument("run", type=Path)
+    judge.add_argument("--prepare-only", action="store_true", help="Rebuild Gold scores and collect evidence offline")
+    judge.add_argument("--model", help="Separate judge model")
+    judge.add_argument("--api-protocol", choices=("openai", "anthropic"))
+    judge.add_argument("--max-requests", type=_positive, default=20)
+    judge.add_argument("--max-tokens", type=_positive, default=60_000)
+    judge.add_argument("--timeout", type=_positive, default=60)
 
     demo = commands.add_parser("demo", help="Prepare a repeatable local Git example with review and fix cases")
     _output(demo)
@@ -178,7 +196,7 @@ async def _run(
                                        case_ids=tuple(args.case_ids), probe_runner=probe_runner)
     model = Model.configured(name=args.model, protocol=args.api_protocol, max_turns=args.max_turns, timeout=args.timeout,
                              max_tokens=args.max_tokens, max_cost=args.max_cost, fold_memory_mode=args.fold_memory_mode,
-                             thinking=args.thinking, max_tools=args.max_tools)
+                             thinking=args.thinking, max_tools=args.max_tools, record_snapshots=args.record_snapshots)
     if args.command == "review":
         return await review(
             Repository(args.repo), args.base, args.head, focus=args.focus, skill=None if args.no_skill else args.skill,
@@ -195,21 +213,42 @@ async def _run(
             if args.finding:
                 raise ValueError("--finding requires --review.")
             repo, commit, issue, source = Repository(args.repo or Path.cwd()), args.commit or "HEAD", args.issue, None
+        if args.auto_tests:
+            if args.fail_to_pass or args.pass_to_pass or args.test_patch:
+                raise ValueError("Use either --auto-tests or manually supplied acceptance tests.")
+            base = args.base
+            if base is None and args.review:
+                review_report = read_review(args.review)
+                base = review_report.get("merge_base") or review_report.get("base")
+            preparation, report, plan, test_patch = await prepare_tests(
+                repo, base, commit, issue=issue, runner=runner, model=model, output=args.output, source=source,
+                expected_behavior=args.expected_behavior,
+            )
+            if plan is None:
+                return preparation, report
+            source = {**(source or {}), "test_preparation": str(preparation / "test-plan.json")}
+        else:
+            plan = TestPlan(tuple(args.fail_to_pass or ()), tuple(args.pass_to_pass or ()))
+            test_patch = args.test_patch.read_bytes() if args.test_patch else b""
         return await fix(
-            repo, commit, issue=issue, plan=TestPlan(tuple(args.fail_to_pass), tuple(args.pass_to_pass)),
+            repo, commit, issue=issue, plan=plan,
             runner=runner,
             model=model, output=args.output, source=source,
-            test_patch=args.test_patch.read_bytes() if args.test_patch else b"",
+            test_patch=test_patch,
         )
     return await evaluate(args.cases, model=model, output=args.output, runner=runner,
                           baseline_skill=args.skill, evolved_skill=args.evolved_skill, progress=progress, probe_runner=probe_runner,
                           verify_findings=args.verify_findings,
                           repeat=args.repeat, total_tokens=args.total_tokens, total_requests=args.total_requests,
+                          auto_tests=args.auto_tests,
                           case_ids=tuple(args.case_ids),
                           review_groups=tuple(args.review_group) if args.review_group else None)
 
 
 def _print_task_result(args: argparse.Namespace, output: Path, report: dict) -> int:
+    if report.get("kind") == "test-preparation":
+        print(f"{report['status']}: {report.get('reason') or ''}\n{output / 'test-plan.json'}")
+        return 1
     if args.command == "eval" and args.validate_only:
         print(f"eval validation: {report['valid']}/{report['total']} valid\n{output}")
     else:
@@ -292,6 +331,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Restored {args.skill}: {rollback(args.skill, args.to)}")
         elif args.command == "compare-evals":
             print(compare_evaluations(args.baseline, args.candidate, args.output) / "comparison.json")
+        elif args.command == "judge":
+            judge = None
+            if not args.prepare_only:
+                if not args.model:
+                    raise ValueError("Choose a judge model with --model, or use --prepare-only.")
+                judge = Model.configured(name=args.model, protocol=args.api_protocol, max_turns=1, timeout=args.timeout,
+                                         request_budget=RequestBudget(args.max_tokens, args.max_requests))
+            directory, _ = asyncio.run(judge_directory(args.run, args.output, model=judge, max_requests=args.max_requests))
+            print(directory / "judge.json")
         else:
             output, report = asyncio.run(_run(args, progress=_eval_progress))
             return _print_task_result(args, output, report)

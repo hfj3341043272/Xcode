@@ -18,6 +18,7 @@ from .fix import TestPlan, check_tests, correct_baseline, fix
 from .review import changed_line_ranges, read_review, review
 from .runtime import Model, Run, provider_error
 from .sandbox import PytestRunner
+from .test_preparation import prepare_tests
 from .workspace import Repository, RepositoryError, git
 
 
@@ -62,6 +63,8 @@ class FixCase(ManifestRow):
     id: str
     repo: Path
     commit: str
+    base: str | None = None
+    confirmed_contract: bool = False
     source: str
     issue: str
     fail_to_pass: tuple[str, ...]
@@ -372,11 +375,22 @@ def summarize(rows: list[dict]) -> dict:
         )
     fixes = [row for row in rows if row["mode"] == "fix"]
     if fixes:
+        prepared = [row for row in fixes if row.get("preparation_status")]
         summary["fix"] = {
             "resolved": sum(row["status"] == "resolved" for row in fixes), "tasks": len(fixes),
             "provider_errors": sum(row["status"] == "provider_error" for row in fixes),
             "fail_to_pass": {"passed": sum(row["f2p_passed"] for row in fixes), "total": sum(row["f2p_total"] for row in fixes)},
             "pass_to_pass": {"passed": sum(row["p2p_passed"] for row in fixes), "total": sum(row["p2p_total"] for row in fixes)},
+            "automatic_preparation": {
+                "attempted": len(prepared), "ready": sum(row["preparation_status"] == "ready" for row in prepared),
+                "existing": sum(row.get("test_source") == "existing" for row in prepared),
+                "generated": sum(row.get("test_source") == "generated" for row in prepared),
+                "needs_confirmation": sum(row["preparation_status"] == "needs_confirmation" for row in prepared),
+            },
+            "elapsed_seconds": round(sum(row.get("elapsed_seconds") or 0 for row in fixes), 3),
+            "tokens": sum(sum((row.get(phase) or {}).get(field, 0)
+                              for field in ("input_tokens", "output_tokens", "side_input_tokens", "side_output_tokens"))
+                          for row in fixes for phase in ("usage", "preparation_usage")),
         }
     return summary
 
@@ -387,13 +401,15 @@ async def evaluate(
     checkpoint: Path | None = None, case_ids: tuple[str, ...] = (), review_groups: tuple[str, ...] | None = None,
     probe_runner: PytestRunner | None = None,
     verify_findings: bool = False,
-    repeat: int = 1, total_tokens: int | None = None, total_requests: int | None = None,
+    repeat: int = 1, total_tokens: int | None = None, total_requests: int | None = None, auto_tests: bool = False,
 ) -> tuple[Path, dict]:
     if repeat < 1 or any(limit is not None and limit < 1 for limit in (total_tokens, total_requests)):
         raise ValueError("Evaluation repeats and budget limits must be positive.")
     manifest = _load_manifest(manifest_path, case_ids)
     if manifest.fixes and runner is None:
         raise ValueError("Fix evaluation requires --image or --local-tests.")
+    if manifest.fixes and auto_tests and not runner.image:
+        raise ValueError("Automatic Fix evaluation requires a Docker image.")
     fixed_skills = []
     if manifest.reviews:
         if review_groups is None:
@@ -432,6 +448,7 @@ async def evaluate(
         if grading_name:
             frozen_files[grading_name] = grading
         fixed_fixes.append({**case.model_dump(mode="json"), "repo": str(repo.path), "commit": commit,
+                            "base": repo.commit(case.base) if case.base else None,
                             "visible_test_patch": visible_name, "test_patch": grading_name})
     frozen_manifest = {
         "name": manifest.name, "kind": manifest.kind,
@@ -448,6 +465,7 @@ async def evaluate(
         "environment": runner.describe() if runner else None,
         "review_environment": probe_runner.describe() if probe_runner else None,
         "independent_verifier": verify_findings,
+        "auto_tests": auto_tests,
         "repeat": repeat, "total_tokens_limit": total_tokens, "total_requests_limit": total_requests,
         "planned_runs": repeat * (len(prepared_reviews) * len(fixed_skills) + len(prepared_fixes)),
         "selected_cases": list(case_ids),
@@ -541,13 +559,33 @@ async def evaluate(
             if budget_stop():
                 return run.path, save()
             assert runner is not None
-            artifact, report = await fix(repo, commit, issue=case.issue, plan=training, runner=runner, model=model,
-                                         output=run.path, test_patch=visible_patch)
+            preparation = None
+            prepared = None
+            if auto_tests:
+                if (grading, test_patch) == (training, visible_patch):
+                    raise ValueError(f"Automatic evaluation of {case.id} requires separate hidden acceptance tests.")
+                preparation, prepared, training, visible_patch = await prepare_tests(
+                    repo, case.base, commit, issue=case.issue, runner=runner, model=model, output=run.path,
+                    expected_behavior=case.issue if case.confirmed_contract else None,
+                )
+            if training is None:
+                artifact, report = preparation, {**prepared, "tokens": None, "patch_sha256": None}
+            else:
+                source = {"test_preparation": str(preparation / "test-plan.json")} if preparation else None
+                artifact, report = await fix(repo, commit, issue=case.issue, plan=training, runner=runner, model=model,
+                                             output=run.path, test_patch=visible_patch, source=source)
             row = {
                 "id": case.id, "source": case.source, "mode": "fix", "commit": commit,
                 "artifact": artifact.name, "status": "provider_error" if report["status"] == "provider_error" else "unresolved",
                 "reason": report["reason"], "tokens": report["tokens"], "attempt": attempt_no,
                 "f2p_total": len(grading.fail_to_pass), "p2p_total": len(grading.pass_to_pass), "f2p_passed": 0, "p2p_passed": 0,
+                "test_preparation": preparation.name if preparation else None,
+                "preparation_status": prepared["status"] if prepared else None,
+                "test_source": (prepared.get("observations", {}).get(training.fail_to_pass[0], {}).get("source")
+                                if prepared and training else None),
+                "preparation_usage": prepared.get("usage") if prepared else None,
+                "usage": report.get("usage"), "elapsed_seconds": report.get("elapsed_seconds", 0)
+                + (prepared["elapsed_seconds"] if prepared and training else 0),
             }
             if report["patch_sha256"]:
                 await _grade_fix(run, row, repo, commit, grading, runner, artifact, test_patch)
@@ -595,6 +633,7 @@ def compare_evaluations(baseline: Path, candidate: Path, output: Path) -> Path:
                      "gained": sorted(new_hits - old_hits), "lost": sorted(old_hits - new_hits),
                      "baseline_fp": before.get("fp"), "candidate_fp": after.get("fp")})
     run = Run(output, "eval_comparison", baseline=left["run_id"], candidate=right["run_id"],
+              baseline_auto_tests=left.get("auto_tests", False), candidate_auto_tests=right.get("auto_tests", False),
               baseline_runtime_sha256=left.get("runtime_sha256"), candidate_runtime_sha256=right.get("runtime_sha256"),
               same_review_verifier=left.get("independent_verifier") == right.get("independent_verifier"),
               baseline_verifier=left.get("independent_verifier"), candidate_verifier=right.get("independent_verifier"))
@@ -642,7 +681,7 @@ def evaluated_review(directory: Path, case_id: str, group: str, attempt: int = 1
 
 def _copy_checkpoint_evidence(source: Path, target: Path, rows: list[dict]) -> None:
     source = source.resolve()
-    artifacts = {row["artifact"] for row in rows if row.get("artifact")}
+    artifacts = {row[key] for row in rows for key in ("artifact", "test_preparation") if row.get(key)}
     for name in artifacts | {"tests"}:
         path = source / name
         if Path(name).name != name or path.parent != source or path.resolve() != path:
@@ -671,10 +710,12 @@ async def resume_evaluation(
                              max_turns=previous["max_tool_batches"], timeout=previous["timeout_seconds"],
                              max_tokens=previous["max_tokens"], max_cost=previous["max_cost"],
                              max_tools=previous.get("max_tool_calls"),
-                             fold_memory_mode=previous["fold_memory_mode"], thinking=previous["thinking"])
+                             fold_memory_mode=previous["fold_memory_mode"], thinking=previous["thinking"],
+                             record_snapshots=previous.get("record_snapshots", False))
     evolved_skill = checkpoint / "evolved-skill.md"
     return await evaluate(checkpoint / "manifest.json", model=model, output=output, runner=runner, probe_runner=probe_runner,
                           verify_findings=previous.get("independent_verifier", False),
+                          auto_tests=previous.get("auto_tests", False),
                           repeat=previous.get("repeat", 1), total_tokens=previous.get("total_tokens_limit"),
                           total_requests=previous.get("total_requests_limit"),
                           case_ids=tuple(previous.get("selected_cases", ())),

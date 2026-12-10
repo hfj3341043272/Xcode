@@ -237,7 +237,7 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         agent, _ = self.agent("openai", [
             ModelResponse("part", "length", TokenUsage(3, 2),
                           (ToolCall("bad", "read_file", {"file_path": "notes.txt"}),), ended_early=True),
-        ])
+        ], budget=Budget(max_tokens=5))
         result = await agent.run_once("Inspect.")
         self.assertEqual((result["text"], result["stop_reason"]), ("part", "length"))
         self.assertFalse(agent.executor.read_versions)

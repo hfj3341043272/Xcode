@@ -285,9 +285,12 @@ class AnthropicAdapter:
                 message = await self.client.messages.create(**params)
                 stopped = True
             else:
+                observed_usage = None
                 try:
                     async with self.client.messages.stream(**params) as stream:
                         async for event in stream:
+                            if event.type == "message_start":
+                                observed_usage = _anthropic_usage(event.message.usage)
                             if event.type == "message_stop":
                                 stopped = True
                             if event.type != "content_block_delta":
@@ -303,7 +306,7 @@ class AnthropicAdapter:
                 except ValueError as exc:
                     if not str(exc).startswith("Unable to parse tool parameter JSON from model"):
                         raise
-                    raise InvalidToolStream("The model streamed malformed tool input.") from None
+                    raise InvalidToolStream("The model streamed malformed tool input.", observed_usage) from None
             stop = message.stop_reason
             if not stopped or not stop:
                 raise ModelProtocolError("The Anthropic-compatible stream ended before a finish marker.")

@@ -489,7 +489,9 @@ class Review:
             return ToolResult("Review already recorded.", terminal=True)
 
         checked: list[dict] = []
+        incomplete: list[dict] = []
         rejected = []
+        missing_sources: dict[tuple[str, str, int], SourceReference] = {}
         seen: set[tuple[str, str, int, str]] = set()
         diffs: dict[str, str] = {}
         for index, finding in enumerate(submission.findings, 1):
@@ -506,9 +508,6 @@ class Review:
                 anchored_path = change.old_path if finding.side == "old" else change.new_path
                 if path != anchored_path:
                     raise ValueError(f"Use the {finding.side} path for this change: {anchored_path}.")
-                for reference in finding.related_source:
-                    if not self._read_reference(reference):
-                        raise ValueError(f"Read the cited source at {reference.path}:{reference.line} first.")
                 if set(finding.rule_ids) - self.loaded_rules:
                     raise ValueError("Cite only rule IDs provided by the task.")
                 if finding.behavior_check is not None:
@@ -537,10 +536,26 @@ class Review:
                     raise ValueError(f"Anchor {path}:{finding.line} to a changed line on the {finding.side} side.{hint}")
                 commit = self.head if finding.side == "new" else self.base
                 line = self.repo.line(commit, path, finding.line)
-                checked.append({
-                    **finding.model_dump(exclude_none=True), "path": path, "id": f"R{len(checked) + 1:03}",
+                references = []
+                for reference in finding.related_source:
+                    source_path = relative_path(reference.path)
+                    if protected_path(source_path):
+                        raise ValueError("Cite only reviewable repository paths.")
+                    reference = reference.model_copy(update={"path": source_path})
+                    if not self._read_reference(reference):
+                        if len(missing_sources) < MAX_CITATION_REPAIRS:
+                            missing_sources[(reference.side, reference.path, reference.line)] = reference
+                        raise ValueError(f"Read the cited source at {reference.path}:{reference.line} first.")
+                    references.append(reference.model_dump())
+                candidate = {
+                    **finding.model_dump(exclude_none=True), "path": path, "id": f"R{index:03}",
+                    "related_source": references,
                     "line_text": line[:500],
-                })
+                }
+                if self.verify_findings and not (finding.behavior or finding.behavior_check):
+                    incomplete.append(candidate)
+                    raise ValueError("Supply behavior with trigger, old_behavior and new_behavior, or a supporting behavior_check.")
+                checked.append(candidate)
                 seen.add(key)
             except (ValueError, RepositoryError) as exc:
                 reason = str(exc)[:700]
@@ -550,16 +565,23 @@ class Review:
         unchecked = sorted(set(self.paths) - self.covered)
         self.latest_rejections = [item["reason"] for item in rejected]
         if rejected or unchecked:
-            self.draft_findings = checked
+            for drafts, additions in ((self.draft_findings, checked), (self.incomplete_findings, incomplete)):
+                for candidate in additions:
+                    identity = tuple(candidate[key] for key in ("path", "line", "side", "title"))
+                    if not any(tuple(item[key] for key in ("path", "line", "side", "title")) == identity
+                               for item in drafts):
+                        drafts.append(candidate)
             self.rejections.extend(self.latest_rejections)
             if unchecked:
                 self.rejections.append(f"Diff still unread for {len(unchecked)} file(s).")
-            return ToolResult(json.dumps({
+            return self._citation_repair(list(missing_sources.values()), {
                 "message": "Read any remaining diffs, then submit the full report again. Correct or omit rejected findings.",
                 "accepted_findings": len(checked), "rejected": rejected,
                 "unchecked_count": len(unchecked), "unchecked_files": unchecked[:20],
-            }, ensure_ascii=False), ok=False)
+            })
         summary = submission.summary
+        if not checked:
+            summary = f"No supported regression findings across {len(self.covered)} reviewed files."
         if len(summary) > SUMMARY_CHARS:
             summary = summary[:SUMMARY_CHARS - 3].rstrip() + "..."
         self.submission = summary, checked
@@ -577,7 +599,7 @@ async def review(
 ) -> tuple[Path, dict]:
     base, head = repo.commit(base_ref), repo.commit(head_ref)
     ancestor = repo.merge_base(base, head)
-    handler = Review(repo, ancestor, head, probe_runner)
+    handler = Review(repo, ancestor, head, probe_runner, verify_findings=verify_findings)
     skill_text = skill.read_text(encoding="utf-8") if skill is not None else ""
     if len(skill_text) > 24_000:
         raise ValueError("The review checklist exceeds 24,000 characters.")
@@ -614,6 +636,7 @@ async def review(
             explore = explore and "agent" in allowed
             compact_tool = "compact_context" in allowed
         run.details["skill_name"] = definition.name
+        run.details["skill_rule_ids"] = sorted(handler.loaded_rules)
         record_skill_event(run.path, USAGE_LOG, event="invoke", skill=definition.name, sha256=skill_hash,
                            rules=selected_rules)
         run.event({"event": "skill_loaded", "skill": definition.name, "sha256": skill_hash, "rules": selected_rules})
@@ -663,7 +686,8 @@ async def review(
                         + instructions + "\n\n"
                         "Use the task focus to scope the review and apply checklist items relevant to the changed code. "
                         "Submit one evidenced finding per behavioral defect. "
-                        "Populate behavior with the concrete trigger and its old and new outcomes. "
+                        "Supply behavior with a concrete trigger and old and new outcomes, or cite a supporting behavior_check. "
+                        "Related_source is optional. Use it only for exact side and line numbers already displayed. "
                         "Copy the path, numeric line and side from +NUMBER (new) or -NUMBER (old) in the diff. "
                         "Before submission, try to disprove each claim with the same input on base. "
                         "Anchor shared behavior changes at their implementation. Use a weakened test to locate and "
@@ -693,11 +717,23 @@ async def review(
         reason = model_failure(exc)
     unchecked = sorted(set(handler.paths) - handler.covered)
     if handler.submission is None:
-        findings = handler.draft_findings
-        summary = ("Partial review. The verified locations from the last submission are listed below."
-                   if findings else "The review did not return a valid submission.")
-        status = "provider_error" if provider_error(reason) else "partial" if findings or not reason else "failed"
-        reason = reason or ("incomplete_submission" if findings else "missing_submission")
+        findings = [{**item, "id": f"R{index:03}"} for index, item in enumerate(handler.draft_findings, 1)]
+        has_drafts = bool(findings or handler.incomplete_findings)
+        if verify_findings:
+            pending = {}
+            for item in [*handler.incomplete_findings, *findings]:
+                pending[(item["path"], item["line"], item["side"], item["title"])] = item
+            for index, item in enumerate(pending.values(), 1):
+                item = {**item, "id": f"R{index:03}"}
+                handler.unconfirmed.append(item)
+                handler.verification.append({"finding": item["id"], "status": "insufficient_evidence",
+                                             "reason": "Submission did not reach independent verification."})
+            findings = []
+        summary = ("Partial review. The findings with validated locations are listed below."
+                   if findings else "Partial review. Candidate findings remain unconfirmed."
+                   if has_drafts else "The review did not return a valid submission.")
+        status = "provider_error" if provider_error(reason) else "partial" if has_drafts or not reason else "failed"
+        reason = reason or ("incomplete_submission" if has_drafts else "missing_submission")
     else:
         summary, findings = handler.submission
         if any(item["status"] == "insufficient_evidence" for item in handler.verification):

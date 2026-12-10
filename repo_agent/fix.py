@@ -6,10 +6,11 @@ import hashlib
 import json
 from pathlib import Path
 
+from pydantic import Field
 from agents.permissions import protected_path
 from agents.storage import atomic_write_bytes
 from agents.tool_registry import ToolContext, ToolResult, ToolSpec
-from agents.tool_schemas import VerifyFixTestsArgs
+from agents.tool_schemas import ToolArgs, VerifyFixTestsArgs
 from agents.tools import file_registry
 
 from .review import read_review
@@ -35,6 +36,10 @@ class TestPlan:
             "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "pyproject.toml", "tox.ini", "setup.cfg",
             "pytest.py", "pytest/__init__.py",
         }
+
+
+class RunTestArgs(ToolArgs):
+    node: str = Field(min_length=1, max_length=500)
 
 
 async def check_tests(
@@ -138,6 +143,7 @@ async def fix(
     baseline, verification, changed = [], [], []
     patch_hash = tokens = None
     patch_source = None
+    usage = None
     protected = plan.protected()
     visible_sources: dict[str, str] = {}
 
@@ -197,6 +203,22 @@ async def fix(
                     "verify_fix_tests", "Run the fixed set of acceptance tests on a disposable snapshot of your current changes.",
                     VerifyFixTestsArgs, run_tests,
                 ))
+                if runner.image:
+                    async def run_related(arguments: RunTestArgs, _: ToolContext) -> ToolResult:
+                        if protected_path(test_file(arguments.node)):
+                            return ToolResult("Choose an ordinary project test file.", ok=False)
+                        candidate, _ = snapshot.patch(protected)
+                        with repo.snapshot(commit, exclude_protected=True) as isolated:
+                            if candidate:
+                                isolated.apply(candidate)
+                            if test_patch:
+                                isolated.apply(test_patch)
+                            observation = await runner.probe_test(isolated.path, arguments.node)
+                        run.event({"event": "fix_related_test", "node": arguments.node, **observation})
+                        return ToolResult(json.dumps(observation, ensure_ascii=False), ok=observation["outcome"] == "passed")
+
+                    registry.register(ToolSpec("run_tests", "Run one named pytest node for investigation. "
+                                               "The fixed acceptance checks remain required.", RunTestArgs, run_related))
                 try:
                     result = await model.run(
                         workspace=snapshot.path, run=run, edit=True,
@@ -217,6 +239,7 @@ async def fix(
                         fix_verified=fix_verified,
                     )
                     tokens = result["tokens"]
+                    usage = result.get("usage")
                     reason = result.get("stop_reason")
                 except asyncio.TimeoutError:
                     reason = "model_timeout"
@@ -258,6 +281,7 @@ async def fix(
     report = {
         **run.details, "version": 1, "kind": "repository-fix", "status": status, "reason": reason,
         "baseline": baseline, "verification": verification, "patch_sha256": patch_hash, "patch_source": patch_source,
+        "usage": usage,
         "changed_files": changed, "tokens": tokens,
     }
     run.write("fix.json", report)

@@ -420,7 +420,7 @@ class RepoAgentTests(unittest.IsolatedAsyncioTestCase):
             trace = [json.loads(line) for line in (run.path / "trace.jsonl").read_text(encoding="utf-8").splitlines()]
             self.assertTrue(any(row["event"] == "model_response" and row["status"] == "interrupted" for row in trace))
 
-    async def test_review_skips_evidence_recheck_when_coverage_and_anchors_are_clear(self):
+    async def test_review_can_submit_in_first_closing_batch_when_coverage_is_clear(self):
         async def submit(arguments, context):
             return ToolResult("done", terminal=True)
 
@@ -443,7 +443,8 @@ class RepoAgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["stop_reason"], "terminal")
             self.assertEqual(len(adapter.requests), 2)
             self.assertEqual(result["usage"]["tool_batches"], 2)
-            self.assertIn("review_evidence_recheck_skipped", (run.path / "trace.jsonl").read_text(encoding="utf-8"))
+            self.assertIn("read_file", adapter.requests[-1][2])
+            self.assertIn("review_evidence_recheck", (run.path / "trace.jsonl").read_text(encoding="utf-8"))
 
     async def test_review_retries_a_malformed_submission_and_keeps_findings_with_a_long_summary(self):
         with TemporaryDirectory() as temporary:
@@ -468,7 +469,8 @@ class RepoAgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(report["findings"]), 1)
             self.assertLessEqual(len(report["summary"]), 1500)
             self.assertEqual(report["usage"]["tool_batches"], 3)
-            self.assertEqual([request[2] for request in adapter.requests[1:]], [["submit_review"], ["submit_review"]])
+            self.assertIn("review_diff", adapter.requests[1][2])
+            self.assertEqual(adapter.requests[-1][2], ["submit_review"])
             self.assertIn("Tool input must be a complete JSON object", json.dumps(adapter.requests[-1][1]))
             trace = (artifact / "trace.jsonl").read_text(encoding="utf-8")
             self.assertIn("review_submission_retry", trace)

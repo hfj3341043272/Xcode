@@ -13,7 +13,7 @@ from uuid import uuid4
 from .config import load_token_rates
 from .context import AUTO_COMPACT_THRESHOLD, ContextManager
 from .model_adapter import ModelAdapter, TextCallback, safe_text
-from .model_response import ModelProtocolError, ModelResponse, TokenUsage, ToolCall
+from .model_response import InvalidToolStream, ModelProtocolError, ModelResponse, TokenUsage, ToolCall
 from .permissions import WorkspacePermissions
 from .subagent import EXPLORE_PROMPT
 from .tool_executor import ToolExecutor
@@ -106,6 +106,7 @@ class Agent:
                  enable_folding: bool = True, compact_tool: bool = True, max_fold_limit: int | None = None,
                  fold_memory_mode: str = "single_json", auto_compact_threshold: float = AUTO_COMPACT_THRESHOLD,
                  run_observer: Callable[[dict], None] | None = None, fold_observer: Callable[[dict], None] | None = None,
+                 snapshot_observer: Callable[[dict], None] | None = None,
                  on_text: TextCallback | None = None):
         self.adapter = adapter
         self.permissions = permissions
@@ -119,6 +120,9 @@ class Agent:
         )
         self.run_observer = run_observer
         self.fold_observer = fold_observer
+        self.snapshot_observer = snapshot_observer
+        self.request_number = 0
+        self.recoveries = 0
         self.on_text = on_text
         self.executor = ToolExecutor(permissions, agent_id=self.session_id, observer=self._observe)
         self._task: asyncio.Task | None = None
@@ -151,50 +155,87 @@ class Agent:
             self.run_observer({"agent_session_id": self.session_id, **event})
 
     @contextmanager
-    def _trace_request(self, kind: str):
+    def _trace_request(self, kind: str, snapshot: dict | None = None):
         if self.budget.shared is not None:
             self.budget.shared.request()
         request_id = uuid4().hex
+        self.request_number += 1
         details = {"request_id": request_id, "kind": kind, "tool_batches": self.current_turns,
                    "protocol": self.adapter.protocol, "model": self.adapter.model}
         started = monotonic()
         self._observe({"event": "model_request", **details})
+        if self.snapshot_observer and snapshot is not None:
+            snapshot.update(details, agent_session_id=self.session_id, request_number=self.request_number)
+            self.snapshot_observer(snapshot)
         try:
             yield details
         except asyncio.CancelledError:
             details["status"] = "interrupted"
+            details.setdefault("metering", "unavailable")
             raise
         except Exception as exc:
             details.update(status="failed", error=type(exc).__name__)
+            if isinstance(exc, InvalidToolStream):
+                details["metering"] = "input_only" if exc.usage is not None else "unavailable"
+                if exc.usage is not None:
+                    self.budget.add_usage(exc.usage)
+                    details.update(tokens=exc.usage.as_dict(), total_input_tokens=exc.usage.total_input_tokens,
+                                   cached_input_tokens=exc.usage.cached_input_tokens)
+            elif "tokens" not in details:
+                details["metering"] = "unavailable"
             if isinstance(status := getattr(exc, "status_code", None), int):
                 details["http_status"] = status
             raise
         else:
             details["status"] = "complete"
         finally:
-            self._observe({"event": "model_response", "elapsed_seconds": round(monotonic() - started, 3), **details})
+            details["elapsed_seconds"] = round(monotonic() - started, 3)
+            self._observe({"event": "model_response", **details})
+            if self.snapshot_observer and snapshot is not None:
+                snapshot.update(details)
+                self.snapshot_observer(snapshot)
 
     def _retry(self, event: dict, trace: dict) -> None:
         if self.budget.shared is not None:
             self.budget.shared.request()
         self._observe({**event, "request_id": trace["request_id"]})
+        trace.setdefault("retries", []).append(event)
 
-    def _record_usage(self, response: ModelResponse, trace: dict, *, side: bool = False) -> None:
+    def _record_usage(self, response: ModelResponse, trace: dict, *, side: bool = False, snapshot: dict | None = None) -> None:
         self.budget.add_usage(response.usage, side=side)
         trace.update(tokens=response.usage.as_dict(), total_input_tokens=response.usage.total_input_tokens,
                      stop_reason=response.stop_reason)
         if response.usage.cached_input_tokens:
             trace["cached_input_tokens"] = response.usage.cached_input_tokens
+        if snapshot is not None:
+            snapshot["response"] = response.native_message or {"text": response.text}
+            snapshot["tool_calls"] = [{"id": call.id, "name": call.name, "arguments": call.arguments,
+                                       "parse_error": call.parse_error} for call in response.tool_calls]
+
+    def _request_snapshot(self, system: str, messages: list[dict], tools: list[dict], **settings) -> dict | None:
+        if self.snapshot_observer is None:
+            return None
+        return {
+            "system": system, "messages": messages, "tools": tools, "settings": settings,
+            "budget_state": {
+                "tool_batches": self.current_turns, "tool_limit": self.budget.max_turns,
+                "tool_calls": self.budget.tool_calls, "input_tokens": self.budget.input_tokens,
+                "output_tokens": self.budget.output_tokens, "side_input_tokens": self.budget.side_input,
+                "side_output_tokens": self.budget.side_output, "token_limit": self.budget.max_tokens,
+            },
+            "fold_count": self.context.fold_count, "unresolved_calls": list(self.context.unresolved.values()),
+        }
 
     async def side_query(self, system: str, prompt: str, *, max_tokens: int) -> str:
         if reason := self.budget.exceeded(include_turns=False):
             raise RuntimeError(reason)
-        with self._trace_request("side_query") as trace:
+        snapshot = self._request_snapshot(system, [{"role": "user", "content": prompt}], [], max_tokens=max_tokens)
+        with self._trace_request("side_query", snapshot) as trace:
             response = await self.adapter.side_query(
                 system, prompt, max_tokens=max_tokens,
                 on_retry=lambda event: self._retry(event, trace),
             )
-            self._record_usage(response, trace, side=True)
+            self._record_usage(response, trace, side=True, snapshot=snapshot)
         return response.text
 
     def _on_fold(self, event: dict) -> None:
@@ -224,6 +265,7 @@ class Agent:
             enable_folding=self.context.enabled, max_fold_limit=self.context.limit,
             fold_memory_mode=self.context.mode, auto_compact_threshold=self.context.threshold,
             run_observer=self.run_observer, fold_observer=self.fold_observer,
+            snapshot_observer=self.snapshot_observer,
         )
         self._observe({"event": "explore_started", "child_agent_session_id": child.session_id})
         ok = False
@@ -275,16 +317,25 @@ class Agent:
                 return "budget_exceeded"
             if self.budget.shared is not None and self.budget.shared.exceeded():
                 return "budget_exceeded"
-            with self._trace_request("agent_loop") as trace:
-                response = await self.adapter.generate(
-                    self.system, self.context.messages, self.registry.schemas(), on_text=emit,
-                    on_retry=lambda event: self._retry(event, trace),
-                    **({"required_tool": required_tool} if required_tool else {}),
-                )
-                self._record_usage(response, trace)
-                self.context.record_request(response.usage)
-                self._validate_calls(response.tool_calls)
+            tools = self.registry.schemas()
+            snapshot = self._request_snapshot(self.system, self.context.messages, tools, required_tool=required_tool)
+            try:
+                with self._trace_request("agent_loop", snapshot) as trace:
+                    response = await self.adapter.generate(
+                        self.system, self.context.messages, tools, on_text=emit,
+                        on_retry=lambda event: self._retry(event, trace),
+                        **({"required_tool": required_tool} if required_tool else {}),
+                    )
+                    self._record_usage(response, trace, snapshot=snapshot)
+                    self.context.record_request(response.usage)
+                    self._validate_calls(response.tool_calls)
+            except InvalidToolStream:
+                if not self._recover_output("invalid_tool_stream"):
+                    return "invalid_tool_stream"
+                continue
             if response.ended_early:
+                if response.stop_reason in {"length", "max_tokens"} and self._recover_output(response.stop_reason):
+                    continue
                 if response.text:
                     self.context.messages.append({"role": "assistant", "content": response.text})
                 return response.stop_reason
@@ -295,6 +346,18 @@ class Agent:
                 return reason
             if stop_at_tool_limit and self.budget.exceeded(include_turns=True):
                 return "budget_exceeded"
+
+    def _recover_output(self, reason: str) -> bool:
+        if (self.recoveries >= 2 or self.budget.exceeded(include_turns=True)
+                or self.budget.shared is not None and self.budget.shared.exceeded()):
+            return False
+        self.recoveries += 1
+        self._observe({"event": "model_output_recovery", "reason": reason, "attempt": self.recoveries})
+        self.context.messages.append({"role": "user", "content": (
+            "The preceding response was unusable. Continue from the existing tool results. "
+            "Use one concise action and return complete JSON for any tool call."
+        )})
+        return True
 
     @staticmethod
     def _validate_calls(calls: tuple[ToolCall, ...]) -> None:

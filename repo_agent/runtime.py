@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from time import monotonic
 from typing import Any, AsyncIterator, Awaitable, Callable, ClassVar
 from uuid import uuid4
@@ -17,12 +18,30 @@ from agents.config import clean_env, load_env_file, load_token_rates, resolve_ap
 from agents.model_adapter import SideQuery, is_transport_failure, make_adapter
 from agents.model_response import InvalidToolStream
 from agents.permissions import WorkspacePermissions
+from agents.skill_evolution import redact_skill_text
 from agents.storage import atomic_write_text
 from agents.tool_registry import ToolRegistry
 
 
 def write_json(path: Path, value: Any) -> None:
     atomic_write_text(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+
+def _redact_snapshot(value: Any, key: str) -> Any:
+    if isinstance(value, dict):
+        return {_redact_snapshot(name, key): (
+            "[redacted]" if name.casefold() in {"authorization", "api_key", "apikey", "password", "access_token"}
+            else _redact_snapshot(item, key)
+        ) for name, item in value.items()
+                if name != "signature"}
+    if isinstance(value, list):
+        return [_redact_snapshot(item, key) for item in value]
+    if isinstance(value, str):
+        if key:
+            value = value.replace(key, "[redacted]")
+        value = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{8,}=*", "Bearer [redacted]", value)
+        return redact_skill_text(value).encode("utf-8", errors="replace").decode("utf-8")
+    return value
 
 
 _LEGACY_TRANSPORT_REASONS = {"ConnectError", "ReadError", "WriteError", "CloseError", "RemoteProtocolError",
@@ -84,6 +103,7 @@ class Model:
     on_text: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
     max_tools: int | None = None
     request_budget: RequestBudget | None = field(default=None, repr=False, compare=False)
+    record_snapshots: bool = False
 
     @classmethod
     def configured(
@@ -104,6 +124,7 @@ class Model:
             "max_tool_calls": self.max_tools,
             "timeout_seconds": self.timeout, "max_tokens": self.max_tokens, "max_cost": self.max_cost,
             "fold_memory_mode": self.fold_memory_mode, "thinking": self.thinking,
+            "record_snapshots": self.record_snapshots,
             "token_rates": list(rates) if (rates := load_token_rates()) else None,
             "endpoint_sha256": hashlib.sha256(self.base.encode("utf-8")).hexdigest() if self.base else None,
         }
@@ -115,12 +136,27 @@ class Model:
     def _agent(self, workspace: Path, run: Run, *, edit: bool = False, protected: set[str] | None = None,
                turns: int | None = None, observer: Callable[[dict], None] | None = None, **options) -> Agent:
         budget = self._budget(self.max_turns if turns is None else turns)
+        def save_snapshot(snapshot: dict) -> None:
+            directory = run.path / "snapshots"
+            path = directory / f"{snapshot['request_id']}.json"
+            snapshot.setdefault("time", datetime.now(timezone.utc).isoformat())
+            data = {
+                "run_id": run.run_id, "skill_sha256": run.details.get("skill_sha256"),
+                "skill_rule_ids": run.details.get("skill_rule_ids", []), **snapshot,
+            }
+            try:
+                directory.mkdir(exist_ok=True, mode=0o700)
+                write_json(path, _redact_snapshot(data, self.key))
+            except OSError as exc:
+                run.event({"event": "snapshot_write_failed", "request_id": snapshot["request_id"],
+                           "reason": type(exc).__name__})
         return Agent(
             adapter=make_adapter(self.protocol, self.name, self.key, self.base, thinking=self.thinking),
             permissions=WorkspacePermissions(workspace, edit=edit, archives=run.path / "tool-results",
                                              protected=protected),
             budget=budget, fold_memory_mode=self.fold_memory_mode, run_observer=observer or run.event,
             on_text=self.on_text,
+            snapshot_observer=save_snapshot if self.record_snapshots else None,
             **options,
         )
 
@@ -196,6 +232,21 @@ class Model:
             except asyncio.TimeoutError:
                 run.event({"event": "analysis_timeout"})
                 result = {"text": "", "stop_reason": "analysis_timeout"}
+            if (review_submitted and not review_submitted() and review_evidence
+                    and result["stop_reason"] in {"end_turn", "stop", "analysis_timeout", "invalid_tool_stream"}
+                    and agent.current_turns < self.max_turns - reserved_turns
+                    and (pending := review_evidence()) and (pending["unread_count"] or pending["rejected_findings"])
+                    and monotonic() < deadline - min(20, self.timeout * 0.25)):
+                run.event({"event": "review_analysis_resumed", "pending": pending})
+                try:
+                    continuation = await asyncio.wait_for(run_batch(
+                        "Continue from the existing evidence and address the remaining gaps:\n" + json.dumps(pending)
+                    ), max(0, deadline - monotonic() - min(20, self.timeout * 0.25)))
+                except asyncio.TimeoutError:
+                    run.event({"event": "analysis_timeout"})
+                else:
+                    result["text"] += "\n" + continuation["text"]
+                    result["stop_reason"] = continuation["stop_reason"]
             if is_complete() or result["stop_reason"] == "interrupted" or agent.current_turns >= self.max_turns:
                 return result
             if review_submitted is not None:

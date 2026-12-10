@@ -45,3 +45,7 @@ class ModelProtocolError(RuntimeError):
 
 class InvalidToolStream(ModelProtocolError):
     """The provider streamed tool input that the SDK could not parse."""
+
+    def __init__(self, message: str, usage: TokenUsage | None = None):
+        super().__init__(message)
+        self.usage = usage

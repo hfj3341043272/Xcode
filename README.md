@@ -123,6 +123,37 @@ $candidate = .\run.cmd feedback --review PATH_TO_REVIEW_JSON --type missed_defec
 
 ## 测试
 
+### 自动准备修复验收
+
+Review 可以独立运行。需要修复时，从报告中选定 Finding，再让 Fix 在 Docker 中搜索已有 pytest，必要时生成一个复现用例。
+
+~~~powershell
+.\run.cmd review --repo REPO --base BASE --head HEAD --review-image bear-pytest
+.\run.cmd fix --review REVIEW_JSON --finding R001 --image bear-pytest --auto-tests
+~~~
+
+已有正常版本的 Issue 可传入 `--base`。需要明确业务预期时，用 `--expected-behavior` 记录经开发者确认的接口契约。TestPlan 要求一个能复现缺陷的测试和至少一个已在缺陷版本通过的相关测试。冻结后的节点、基线和生成补丁存放在 `test-plan.json` 对应的运行目录。没有足够证据时返回 `needs_confirmation`。
+
+自动准备和人工指定可使用同一份 Fix 清单。自动组从原始仓库和任务描述获取测试，两个组最终都由清单中的独立留出用例验收。
+
+~~~powershell
+.\run.cmd eval --cases repo_agent/benchmarks/first-formal.json --case click-optional-value --image bear-pytest
+.\run.cmd eval --cases repo_agent/benchmarks/first-formal.json --case click-optional-value --image bear-pytest --auto-tests
+~~~
+
+### 独立裁判与请求快照
+
+`judge` 读取已有 Review 报告和固定 Git 证据，保留 Gold Set 命中结果，并为裁判输出单独的 JSON。对未匹配 Gold 的候选，裁判可确认是否属于额外缺陷。裁判评分、覆盖率和 Token 单独记录，后续仍由维护者核对再沉淀 Skill。
+
+~~~powershell
+.\run.cmd judge .task_outputs/repo-agent/full-budget-eval --prepare-only
+.\run.cmd judge EVALUATION_DIRECTORY --model JUDGE_MODEL --api-protocol openai --max-requests 12
+~~~
+
+`review`、`fix`、`eval` 加 `--record-snapshots` 可保存每次主模型和辅助请求的逻辑输入与输出。按 `request_id` 连接 `snapshots/` 和 `trace.jsonl`，可以检查模型看到的源码、Skill、工具和预算。快照默认关闭，启用后会脱敏并写入任务目录。
+
+### 本地回归
+
 ~~~powershell
 .\.venv\Scripts\python.exe -m pip install pytest
 $env:BEAR_TEST_DOCKER_IMAGE = 'bear-pytest'
