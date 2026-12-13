@@ -48,7 +48,12 @@ class ToolExecutor:
             self.observer({"event": "tool_handler_error", "tool": tool.name, "error": type(exc).__name__})
             result = ToolResult(f"The {tool.name} handler failed. Check the task trace.", ok=False)
         text = result.text.encode("utf-8", errors="replace").decode("utf-8")
-        return ToolResult(self._archive(tool.name, text), result.ok, result.terminal)
+        delivered = self._archive(tool.name, text)
+        if result.evidence is not None:
+            self.observer({"event": "tool_evidence", "tool": tool.name, "call_id": call.id,
+                           "delivery": "inline" if delivered == text else "preview",
+                           **result.evidence})
+        return ToolResult(delivered, result.ok, result.terminal)
 
     def _archive(self, name: str, text: str) -> str:
         if len(text.encode("utf-8")) <= INLINE_TOOL_RESULT_BYTES:

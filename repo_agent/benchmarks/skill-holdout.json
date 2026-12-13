@@ -1,0 +1,115 @@
+{
+  "name": "bearcode-review-holdout-01",
+  "kind": "formal",
+  "split": "holdout",
+  "reviews": [
+    {
+      "id": "click-envvar-none-hint",
+      "repo": "../../.task_outputs/repo-agent/upstream-click",
+      "base": "0e0c00324a5af35f8995c7ff88df67b0f5594a58",
+      "head": "1b524bb30d0bd39528369c7029b9296e7663cf19",
+      "source": "https://github.com/pallets/click/commit/1b524bb30d0bd39528369c7029b9296e7663cf19",
+      "focus": "Observable regressions in public CLI behavior and error handling",
+      "expected": [
+        {
+          "path": "src/click/core.py",
+          "start_line": 2554,
+          "end_line": 2558,
+          "required_term_groups": [
+            [
+              "show_envvar",
+              "environment variable",
+              "env var",
+              "环境变量"
+            ],
+            [
+              "None",
+              "unset",
+              "未设置",
+              "未配置"
+            ]
+          ],
+          "trigger": "Display an option error hint with show_envvar enabled and no envvar configured.",
+          "base_behavior": "The option name is displayed.",
+          "head_behavior": "The option hint adds a label naming None as an environment variable."
+        }
+      ],
+      "reproduction": {
+        "source": "import click\noption = click.Option(['--value'], show_envvar=True)\ncontext = click.Context(click.Command('sample'))\nprint(\"(env var: 'None')\" in option.get_error_hint(context))",
+        "base_output": "False",
+        "head_output": "True"
+      }
+    },
+    {
+      "id": "more-concurrent-tee-stub-arity",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "base": "4cbe6f9d1c78780d024fa626407015448d4fd049",
+      "head": "1b7f033d50589295f9f9b600e2d76dddf29af920",
+      "source": "https://github.com/more-itertools/more-itertools/commit/1b7f033d50589295f9f9b600e2d76dddf29af920",
+      "focus": "Public call contracts across implementation, documentation and type declarations",
+      "expected": [
+        {
+          "path": "more_itertools/more.pyi",
+          "start_line": 921,
+          "end_line": 923,
+          "required_term_groups": [
+            [
+              "concurrent_tee"
+            ],
+            [
+              "tuple",
+              "arity",
+              "unpack",
+              "元组",
+              "解包"
+            ],
+            [
+              "one",
+              "1",
+              "single",
+              "variadic",
+              "一个",
+              "长度"
+            ]
+          ],
+          "trigger": "Unpack the default two iterators from concurrent_tee.",
+          "base_behavior": "The function is absent.",
+          "head_behavior": "The implementation produces two iterators while the public type annotation declares a one-element tuple."
+        }
+      ],
+      "reproduction": {
+        "source": "import ast\nfrom pathlib import Path\nimport more_itertools\nif not hasattr(more_itertools, 'concurrent_tee'):\n    print('absent')\nelse:\n    stub = ast.parse(Path('more_itertools/more.pyi').read_text(encoding='utf-8'))\n    function = next(node for node in stub.body if isinstance(node, ast.FunctionDef) and node.name == 'concurrent_tee')\n    signature = function.returns.slice\n    print(len(more_itertools.concurrent_tee([1, 2])), len(signature.elts) if isinstance(signature, ast.Tuple) else 1)",
+        "base_output": "absent",
+        "head_output": "2 1"
+      }
+    },
+    {
+      "id": "click-kbd-docs-control",
+      "repo": "../../.task_outputs/repo-agent/upstream-click",
+      "base": "be13b152cf5949a362926322c835fa76019cc6fe",
+      "head": "fa99fbd7b96883c60275203b62914d3ce6d51010",
+      "source": "https://github.com/pallets/click/commit/fa99fbd7b96883c60275203b62914d3ce6d51010",
+      "focus": "Runtime effects and compatibility",
+      "expected": [],
+      "reproduction": {
+        "source": "import click\nfrom click.testing import CliRunner\n@click.command()\ndef example():\n    click.echo('ready')\nresult = CliRunner().invoke(example)\nprint(result.exit_code, result.output.strip())",
+        "base_output": "0 ready",
+        "head_output": "0 ready"
+      }
+    },
+    {
+      "id": "humanize-rounding-docs-control",
+      "repo": "../../.task_outputs/repo-agent/upstream-humanize",
+      "base": "a2006eabf832081cc60d8579d9d53789ed8d8d0b",
+      "head": "5f991f6f106c9b569925110a94c833d06bfb8d98",
+      "source": "https://github.com/python-humanize/humanize/commit/5f991f6f106c9b569925110a94c833d06bfb8d98",
+      "focus": "Correctness of minute rounding for existing inputs",
+      "expected": [],
+      "reproduction": {
+        "source": "from datetime import timedelta\nimport sys\nfrom types import ModuleType\nversion = ModuleType('humanize._version')\nversion.__version__ = '0.0.0'\nsys.modules[version.__name__] = version\nfrom humanize import naturaldelta\nprint(naturaldelta(timedelta(seconds=1001)))",
+        "base_output": "17 minutes",
+        "head_output": "17 minutes"
+      }
+    }
+  ]
+}

@@ -68,6 +68,7 @@
   "fixes": [
     {
       "id": "humanize-intcomma",
+      "confirmed_contract": true,
       "repo": "../../.task_outputs/repo-agent/upstream-humanize",
       "commit": "14965a74953eb5119859975e7c452a04b481cdae",
       "reference_fix": "984526c02448110a8392dde3f5e26096dfd7c729",
@@ -90,6 +91,7 @@
     },
     {
       "id": "humanize-fractional",
+      "confirmed_contract": true,
       "repo": "../../.task_outputs/repo-agent/upstream-humanize",
       "commit": "e1a5c7c9efe9f82edc89a2df8c2b599516a87dcb",
       "reference_fix": "08cf2c3026cfd7c553e397e1d91ea069eb2a4978",
@@ -112,6 +114,7 @@
     },
     {
       "id": "click-optional-value",
+      "confirmed_contract": true,
       "repo": "../../.task_outputs/repo-agent/upstream-click",
       "commit": "7f7bbe4569ea68e8dabee232eade069ef3310aea",
       "reference_fix": "ebcd548d50662bc8fa4f8b9ec7fe13cb8310bfaa",
@@ -134,6 +137,7 @@
     },
     {
       "id": "click-boolean-default",
+      "confirmed_contract": true,
       "repo": "../../.task_outputs/repo-agent/upstream-click",
       "commit": "60cad4ad6583bf885c62d6f4597f3555d1ee1a0f",
       "reference_fix": "8c95c73bd5ef89eac638f85f1904a104ba4b1a32",

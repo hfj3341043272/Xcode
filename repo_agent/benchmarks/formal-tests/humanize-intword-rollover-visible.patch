@@ -1,0 +1,34 @@
+diff --git a/test_bear_humanize_intword_rollover_visible.py b/test_bear_humanize_intword_rollover_visible.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_humanize_intword_rollover_visible.py
+@@ -0,0 +1,17 @@
++import sys
++from types import ModuleType
++
++# An uninstalled upstream source snapshot lacks its build-generated version.
++version = ModuleType("humanize._version")
++version.__version__ = "0+benchmark"
++sys.modules.setdefault(version.__name__, version)
++
++import pytest
++from humanize import intword
++
++def test_defect():
++    assert intword(10**24 - 10**19) == "1.0 septillion", "Rounded value must carry to the next unit"
++
++@pytest.mark.parametrize(("value", "expected"), [(4_200_000, "4.2 million"), (10**24, "1.0 septillion"), (3, "3")])
++def test_existing_contract(value, expected):
++    assert intword(value) == expected
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,7 @@
++import sys
++from types import ModuleType
++
++# An uninstalled upstream source snapshot lacks its build-generated version.
++version = ModuleType("humanize._version")
++version.__version__ = "0+benchmark"
++sys.modules.setdefault(version.__name__, version)

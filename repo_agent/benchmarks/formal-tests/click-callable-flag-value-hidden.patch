@@ -1,0 +1,25 @@
+diff --git a/test_bear_click_callable_flag_value_heldout.py b/test_bear_click_callable_flag_value_heldout.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_click_callable_flag_value_heldout.py
+@@ -0,0 +1,20 @@
++import click
++from click.testing import CliRunner
++
++def transform():
++    return "executed"
++
++@click.command()
++@click.option("--transform", flag_value=transform, type=click.UNPROCESSED, default=True)
++def cli(transform):
++    click.echo("callable" if callable(transform) else transform)
++
++def test_defect():
++    result = CliRunner().invoke(cli)
++    assert result.exit_code == 0
++    assert result.output == "callable\n", "flag_value must stay callable when the default is aligned"
++
++def test_existing_contract():
++    result = CliRunner().invoke(cli, default_map={"transform": lambda: "lazy default"})
++    assert result.exit_code == 0
++    assert result.output == "lazy default\n"

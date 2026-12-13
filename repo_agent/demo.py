@@ -56,7 +56,7 @@ def build_demo(output: Path) -> Path:
              "expected": []},
         ],
         "fixes": [
-            {"id": "restore-exit", "repo": path.name, "commit": broken, "source": "Local practice fixture",
+            {"id": "restore-exit", "repo": path.name, "commit": broken, "base": base, "source": "Local practice fixture",
              "issue": "The existing `exit` command stopped working. Restore backwards compatibility and keep `quit` and `/quit`.",
              "fail_to_pass": ["tests/test_commands.py::test_accepts_exit"],
              "pass_to_pass": ["tests/test_commands.py::test_accepts_quit"],

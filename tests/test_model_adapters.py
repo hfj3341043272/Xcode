@@ -9,7 +9,7 @@ import httpx2
 import openai
 
 from agents.model_adapter import AnthropicAdapter, OpenAIAdapter, with_retry
-from agents.model_response import ModelProtocolError
+from agents.model_response import InvalidToolStream, ModelProtocolError
 from agents.tools import file_registry
 
 
@@ -193,6 +193,41 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(result.tool_calls[0].parse_error)
         self.assertIsNone(result.tool_calls[0].arguments)
         self.assertEqual(result.native_message["content"][0]["input"], {})
+
+    async def test_bad_anthropic_stream_is_recoverable_with_a_structured_submission(self):
+        requests = []
+        malformed = [({"type": "tool_use", "id": "bad", "name": "read_file", "input": {}}, [
+            {"type": "input_json_delta", "partial_json": '{"file_path":!}'},
+        ])]
+        valid = anthropic_events([])[0]["message"]
+        valid.update(stop_reason="tool_use", content=[
+            {"type": "tool_use", "id": "good", "name": "submit_review",
+             "input": {"summary": "checked", "findings": []}},
+        ])
+
+        def respond(request):
+            payload = json.loads(request.content)
+            requests.append(payload)
+            if payload.get("stream"):
+                return stream_response(anthropic_events(malformed), anthropic_events=True)
+            return httpx2.Response(200, json=valid)
+
+        url = "https://api.deepseek.com/anthropic"
+        http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+        client = anthropic.AsyncAnthropic(api_key="offline", base_url=url, http_client=http_client, max_retries=0)
+        adapter = AnthropicAdapter("mock", "offline", url, client=client)
+        self.addAsyncCleanup(adapter.close)
+
+        with self.assertRaises(InvalidToolStream):
+            await self.generate(adapter)
+        tools = [{"name": "submit_review", "input_schema": {"type": "object"}}]
+        result = await adapter.generate("Submit", [{"role": "user", "content": "Review source"}], tools,
+                                        on_text=lambda _: None, on_retry=lambda _: None, required_tool="submit_review")
+        self.assertEqual(len(requests), 2)
+        self.assertNotIn("stream", requests[1])
+        self.assertEqual(requests[1]["tool_choice"], {"type": "tool", "name": "submit_review"})
+        self.assertEqual(result.tool_calls[0].arguments, {"summary": "checked", "findings": []})
+        self.assertEqual(result.usage.total_input_tokens, 25)
 
     async def test_retry_limit_backoff_and_no_replay_after_visible_text(self):
         request = AsyncMock(side_effect=[httpx2.ReadError("interrupted")] * 4)

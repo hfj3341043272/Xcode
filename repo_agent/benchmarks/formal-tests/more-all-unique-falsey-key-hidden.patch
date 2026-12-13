@@ -1,0 +1,20 @@
+diff --git a/test_bear_more_all_unique_falsey_key_heldout.py b/test_bear_more_all_unique_falsey_key_heldout.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_more_all_unique_falsey_key_heldout.py
+@@ -0,0 +1,15 @@
++from more_itertools import all_unique
++
++class LastDigit:
++    def __len__(self):
++        return 0
++
++    def __call__(self, value):
++        return [value % 10]
++
++def test_defect():
++    assert not all_unique([7, 17], key=LastDigit()), "The falsey callable key must be used for unhashable keys"
++
++def test_existing_contract():
++    assert all_unique([7, 18], key=lambda value: [value % 10])
++    assert not all_unique([[1], [1]])

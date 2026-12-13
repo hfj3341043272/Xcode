@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -18,6 +19,7 @@ class RepositoryError(RuntimeError):
 
 def git(
     directory: Path, *args: str, data: bytes | None = None, metadata: Path | None = None,
+    allowed_codes: tuple[int, ...] = (0,),
 ) -> bytes:
     command = [
         "git", "--no-optional-locks", "--literal-pathspecs", "-c", "core.autocrlf=false",
@@ -35,7 +37,7 @@ def git(
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RepositoryError(f"Git operation failed: {exc}") from exc
-    if result.returncode:
+    if result.returncode not in allowed_codes:
         raise RepositoryError(result.stderr.decode("utf-8", errors="replace").strip() or "Git operation failed.")
     return result.stdout
 
@@ -54,6 +56,14 @@ def relative_path(value: str) -> str:
     return path.as_posix()
 
 
+@dataclass(frozen=True)
+class FileChange:
+    path: str
+    status: str
+    old_path: str | None
+    new_path: str | None
+
+
 class Repository:
     def __init__(self, path: Path):
         self.path = Path(os.fsdecode(git(path.resolve(), "rev-parse", "--show-toplevel").rstrip(b"\r\n"))).resolve()
@@ -70,12 +80,35 @@ class Repository:
     def changed_paths(self, base: str, head: str) -> list[str]:
         return path_list(git(self.path, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, head, "--"))
 
-    def diff(self, base: str, head: str, path: str, *, context: int = 3) -> str:
+    def changes(self, base: str, head: str) -> list[FileChange]:
+        entries = iter(path_list(git(self.path, "diff", "--no-ext-diff", "--find-renames",
+                                     "--name-status", "-z", base, head, "--")))
+        changes = []
+        for status in entries:
+            path = next(entries)
+            if status.startswith("R"):
+                renamed = next(entries)
+                changes.append(FileChange(renamed, "renamed", path, renamed))
+            else:
+                kind = {"A": "added", "D": "deleted"}.get(status, "modified")
+                changes.append(FileChange(path, kind, None if kind == "added" else path,
+                                          None if kind == "deleted" else path))
+        return changes
+
+    def diff(self, base: str, head: str, path: str, *, context: int = 3, old_path: str | None = None) -> str:
+        paths = (old_path, path) if old_path and old_path != path else (path,)
         result = git(
-            self.path, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", f"--unified={context}",
-            base, head, "--", path,
+            self.path, "diff", "--no-ext-diff", "--no-textconv", "--find-renames" if len(paths) > 1 else "--no-renames",
+            f"--unified={context}", base, head, "--", *paths,
         )
         return result.decode("utf-8", errors="replace")
+
+    def python_paths_containing(self, commit: str, name: str) -> Iterator[str]:
+        data = git(self.path, "grep", "-l", "-z", "-I", "-F", "-e", name, commit, "--", allowed_codes=(0, 1))
+        for entry in path_list(data):
+            revision, _, path = entry.partition(":")
+            if revision == commit and path.endswith(".py") and not protected_path(path):
+                yield relative_path(path)
 
     def source_lines(self, commit: str, path: str, *, max_bytes: int | None = None) -> list[str]:
         location = f"{commit}:{path}"
@@ -95,16 +128,21 @@ class Repository:
         return lines[line - 1]
 
     @contextmanager
-    def snapshot(self, commit: str) -> Iterator[Snapshot]:
+    def snapshot(self, commit: str, *, exclude_protected: bool = False) -> Iterator[Snapshot]:
         with TemporaryDirectory(prefix="bear-repo-") as temporary:
             root = Path(temporary).resolve()
             snapshot = Snapshot(root, commit)
             modes = git(self.path, "ls-tree", "-r", "-z", commit)
+            visible = []
             for entry in path_list(modes):
                 header, path = entry.split("\t", 1)
+                if exclude_protected and protected_path(path):
+                    continue
                 if header.split(" ", 1)[0] not in {"100644", "100755"}:
                     raise RepositoryError(f"The snapshot requires regular tracked files, found a link or submodule at {path}.")
                 relative_path(path)
+                if exclude_protected:
+                    visible.append(path.encode("utf-8") + b"\0")
             snapshot.path.mkdir()
             object_format = "sha256" if len(commit) == 64 else "sha1"
             git(root, "init", "--bare", "--template=", f"--object-format={object_format}", str(snapshot.metadata))
@@ -113,7 +151,10 @@ class Repository:
                 "--no-recurse-submodules", self.path.as_uri(), commit,
             )
             snapshot.git("read-tree", commit)
-            snapshot.git("checkout-index", "--all", "--index")
+            if exclude_protected:
+                snapshot.git("checkout-index", "-z", "--stdin", data=b"".join(visible))
+            else:
+                snapshot.git("checkout-index", "--all", "--index")
             yield snapshot
 
 

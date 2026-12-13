@@ -1,0 +1,23 @@
+diff --git a/test_bear_click_callable_flag_value_visible.py b/test_bear_click_callable_flag_value_visible.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_click_callable_flag_value_visible.py
+@@ -0,0 +1,18 @@
++import click
++from click.testing import CliRunner
++
++class Backend:
++    pass
++
++@click.command()
++@click.option("--backend", flag_value=Backend, type=click.UNPROCESSED, default=True)
++def cli(backend):
++    click.echo(backend is Backend)
++
++def test_defect():
++    result = CliRunner().invoke(cli)
++    assert result.exit_code == 0
++    assert result.output == "True\n", "flag_value must stay callable when selecting the default"
++
++def test_existing_contract():
++    assert CliRunner().invoke(cli, ["--backend"]).output == "True\n"

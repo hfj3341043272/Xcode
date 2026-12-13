@@ -27,6 +27,7 @@ class ToolCall:
     name: str
     arguments: object
     parse_error: str | None = None
+    invalid_input: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -41,3 +42,11 @@ class ModelResponse:
 
 class ModelProtocolError(RuntimeError):
     """A provider returned an incomplete or unusable message."""
+
+
+class InvalidToolStream(ModelProtocolError):
+    """The provider streamed tool input that the SDK could not parse."""
+
+    def __init__(self, message: str, usage: TokenUsage | None = None):
+        super().__init__(message)
+        self.usage = usage

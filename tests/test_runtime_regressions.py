@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agents.agent import Agent, Budget
+from agents.agent import Agent, Budget, RequestBudget
 from agents.config import load_env_file, resolve_api_config
 from agents.context import tool_batches
 from agents.frontmatter import format_frontmatter, parse_frontmatter
@@ -207,6 +207,38 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         budget.add_usage(TokenUsage(5, 2, cached_input_tokens=8, cache_additional_input_tokens=8), side=True)
         self.assertEqual(budget.exceeded(include_turns=False), "Token limit reached.")
 
+    async def test_settlement_still_obeys_tool_batch_and_tool_call_limits(self):
+        async def submit(args, context):
+            self.fail("The exhausted tool budget must block the submission")
+
+        for budget in (Budget(max_tokens=8, max_turns=0), Budget(max_tokens=8, max_tools=1, tool_calls=1)):
+            agent, adapter = self.agent("anthropic", [[ToolCall("report", "submit", {})]], budget=budget)
+            agent.registry.register(ToolSpec("submit", "Submit", VerifyFixTestsArgs, submit))
+            result = await agent.run_once("Submit.", settle_tool="submit")
+            self.assertEqual(result["stop_reason"], "budget_exceeded")
+            self.assertLessEqual(len(adapter.requests), 1)
+
+    async def test_paid_submission_keeps_validation_and_cannot_run_a_mixed_batch(self):
+        async def reject(args, context):
+            return ToolResult("Missing evidence", ok=False)
+
+        report = ToolCall("report", "submit", {})
+        read = ToolCall("read", "read_file", {"file_path": "notes.txt"})
+        malformed = ToolCall("bad", "submit", {}, "invalid")
+        for calls, expected in (([report], 1), ([report, read], 0), ([malformed], 0)):
+            trace = []
+            budget = Budget(max_tokens=8, shared=RequestBudget(max_requests=1))
+            agent, adapter = self.agent("anthropic", [calls], budget=budget, run_observer=trace.append)
+            agent.registry.register(ToolSpec("submit", "Submit", VerifyFixTestsArgs, reject))
+            result = await agent.run_once("Submit.", settle_tool="submit")
+            self.assertEqual(result["stop_reason"], "budget_exceeded")
+            self.assertEqual(len(adapter.requests), 1)
+            self.assertEqual(budget.tool_calls, expected)
+            self.assertFalse(agent.executor.read_versions)
+            self.assertEqual(sum(event["event"] == "settle_paid_tool_call" for event in trace), expected)
+            if expected:
+                self.assertIn("Missing evidence", str(agent.context.messages[-1]))
+
     async def test_interruption_keeps_completed_results_and_pairs_unfinished_results(self):
         for protocol in ("openai", "anthropic"):
             with self.subTest(protocol=protocol):
@@ -237,7 +269,7 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         agent, _ = self.agent("openai", [
             ModelResponse("part", "length", TokenUsage(3, 2),
                           (ToolCall("bad", "read_file", {"file_path": "notes.txt"}),), ended_early=True),
-        ])
+        ], budget=Budget(max_tokens=5))
         result = await agent.run_once("Inspect.")
         self.assertEqual((result["text"], result["stop_reason"]), ("part", "length"))
         self.assertFalse(agent.executor.read_versions)

@@ -1,0 +1,28 @@
+diff --git a/test_bear_more_value_chain_propagates_typeerror_heldout.py b/test_bear_more_value_chain_propagates_typeerror_heldout.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_more_value_chain_propagates_typeerror_heldout.py
+@@ -0,0 +1,23 @@
++import pytest
++from more_itertools import value_chain
++
++class BrokenAdapter:
++    def __iter__(self):
++        raise TypeError("source failed before first item")
++        yield
++
++def test_defect():
++    try:
++        list(value_chain(BrokenAdapter()))
++    except TypeError as exc:
++        assert str(exc) == "source failed before first item"
++    else:
++        pytest.fail("Iteration error was swallowed before the first yield")
++
++def test_existing_contract():
++    class Scalar:
++        def __iter__(self):
++            raise TypeError("not iterable")
++
++    item = Scalar()
++    assert list(value_chain([], item, [7])) == [item, 7]

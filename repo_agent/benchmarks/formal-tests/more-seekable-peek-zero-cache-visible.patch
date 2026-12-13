@@ -1,0 +1,15 @@
+diff --git a/test_bear_more_seekable_peek_zero_cache_visible.py b/test_bear_more_seekable_peek_zero_cache_visible.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_more_seekable_peek_zero_cache_visible.py
+@@ -0,0 +1,10 @@
++from more_itertools import seekable
++
++def test_defect():
++    iterator = seekable(iter([10, 20, 30]), maxlen=0)
++    assert iterator.peek() == 10
++    assert list(iterator) == [10, 20, 30], "peek must not consume an item from the zero-cache iterable"
++
++def test_existing_contract():
++    iterator = seekable([10, 20, 30], maxlen=2)
++    assert (iterator.peek(), next(iterator), iterator.peek()) == (10, 10, 20)

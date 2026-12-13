@@ -1,0 +1,545 @@
+{
+  "name": "bearcode-review-fix-v1",
+  "kind": "formal",
+  "split": "benchmark",
+  "docker_image": "bear-pytest",
+  "reviews": [
+    {
+      "id": "click-stdin-iterator",
+      "repo": "../../.task_outputs/repo-agent/upstream-click",
+      "base": "cfa6f4ad3e0078db43f866246b483544afa33ed3",
+      "head": "262bdf02288daf9a37b9e815b44acafd62b5c6fe",
+      "source": "https://github.com/pallets/click/issues/2939",
+      "expected": [
+        {
+          "path": "src/click/testing.py",
+          "start_line": 119,
+          "end_line": 125,
+          "side": "new",
+          "any_terms": [
+            "EOFError",
+            "StopIteration",
+            "iterator protocol",
+            "迭代协议",
+            "文件末尾"
+          ],
+          "trigger": "Exhaust sys.stdin using a normal iterator inside a CliRunner command.",
+          "base_behavior": "Iteration stops normally at end of input.",
+          "head_behavior": "_NamedTextIOWrapper.__next__ converts StopIteration to EOFError, aborting the command."
+        }
+      ],
+      "reproduction": {
+        "source": "import sys\nimport click\nfrom click.testing import CliRunner\n@click.command()\ndef cli():\n    for line in sys.stdin:\n        click.echo(line.strip())\nresult = CliRunner().invoke(cli, input='alpha\\n', standalone_mode=False)\ncause = result.exception.__cause__ if result.exception else None\nprint(result.exit_code, type(cause).__name__)",
+        "base_output": "0 NoneType",
+        "head_output": "1 EOFError"
+      },
+      "repository_url": "https://github.com/pallets/click",
+      "basis": "Issue #2939 reports stdin raising at EOF via CliRunner. The two snapshots compare a command using for line in sys.stdin."
+    },
+    {
+      "id": "humanize-intword-carry",
+      "repo": "../../.task_outputs/repo-agent/upstream-humanize",
+      "base": "50a413af6b3d3e052f1f631728ecae2267df6523",
+      "head": "38c99686b9c9e211a3e27c5e1ad99bfdc8e82f04",
+      "source": "https://github.com/python-humanize/humanize/pull/346",
+      "expected": [
+        {
+          "path": "src/humanize/number.py",
+          "start_line": 254,
+          "end_line": 260,
+          "side": "new",
+          "any_terms": [
+            "floating",
+            "precision",
+            "rounding",
+            "septillion",
+            "精度",
+            "浮点",
+            "进位"
+          ],
+          "trigger": "Format a number just below 10**24 with default one-place rounding.",
+          "base_behavior": "The rounded mantissa carries to 1.0 septillion.",
+          "head_behavior": "Multiplying by the scale in floating point misses equality with the integer threshold and keeps 1000.0 sextillion."
+        }
+      ],
+      "reproduction": {
+        "source": "import sys\nfrom types import ModuleType\nversion = ModuleType('humanize._version')\nversion.__version__ = '0.0.0'\nsys.modules[version.__name__] = version\nfrom humanize import intword\nprint(intword(10**24 - 10**19))",
+        "base_output": "1.0 septillion",
+        "head_output": "1000.0 sextillion"
+      },
+      "repository_url": "https://github.com/python-humanize/humanize",
+      "basis": "PR #346 documents rounding carry into the next unit. A septillion boundary reproduces the previous float comparison error."
+    },
+    {
+      "id": "click-choice-metavar",
+      "repo": "../../.task_outputs/repo-agent/upstream-click",
+      "base": "d9ff13369ac78d9acff693faa79f26badd566ab3",
+      "head": "09195f6a92972c4e1bbb5493686456e6ba624520",
+      "source": "https://github.com/pallets/click/pull/3578",
+      "expected": [],
+      "reproduction": {
+        "source": "import click\nfrom click.testing import CliRunner\n@click.command()\n@click.argument('method', type=click.Choice(['foo', 'bar']), required=False)\ndef cli(method):\n    click.echo(method)\nrunner = CliRunner()\nhelp_result = runner.invoke(cli, ['--help'])\nselected = runner.invoke(cli, ['foo'])\nprint(help_result.exit_code, '[[foo|bar]]' in help_result.output, selected.exit_code, selected.output.strip())",
+        "base_output": "0 True 0 foo",
+        "head_output": "0 False 0 foo"
+      },
+      "repository_url": "https://github.com/pallets/click",
+      "basis": "The PR intentionally changes the help spelling for optional Choice arguments. The probe checks help and valid argument parsing before and after."
+    },
+    {
+      "id": "humanize-metric-carry",
+      "repo": "../../.task_outputs/repo-agent/upstream-humanize",
+      "base": "984526c02448110a8392dde3f5e26096dfd7c729",
+      "head": "e46732ed235019682b7bfc6c44443e247b332e95",
+      "source": "https://github.com/python-humanize/humanize/pull/359",
+      "expected": [],
+      "reproduction": {
+        "source": "import sys\nfrom types import ModuleType\nversion = ModuleType('humanize._version')\nversion.__version__ = '0.0.0'\nsys.modules[version.__name__] = version\nfrom humanize import metric\nprint(metric(9999), metric(200000))",
+        "base_output": "10.00 k 200 k",
+        "head_output": "10.0 k 200 k"
+      },
+      "repository_url": "https://github.com/python-humanize/humanize",
+      "basis": "This PR corrects significant-digit rollover. The probe checks the corrected boundary and an unchanged ordinary magnitude."
+    },
+    {
+      "id": "extract-monotonic-review",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "base": "68a4c96b547378831f4ddffc6a5d1675715422cd",
+      "head": "2af32e1202bd5f47563116cbceea4e6b36814afd",
+      "source": "https://github.com/more-itertools/more-itertools/issues/1273",
+      "focus": "Behavior changes and iterator contracts",
+      "expected": [
+        {
+          "path": "more_itertools/more.py",
+          "start_line": 5261,
+          "end_line": 5265,
+          "any_terms": [
+            "ValueError",
+            "exception",
+            "异常"
+          ],
+          "trigger": "Extract an item from a generator that raises a ValueError subclass while it is advanced.",
+          "base_behavior": "The original extract propagates the exception from the source iterator.",
+          "head_behavior": "The monotonic branch reports a plain ValueError for an invalid index, losing the real cause."
+        }
+      ],
+      "reproduction": {
+        "source": "from inspect import signature\nfrom more_itertools import extract\nclass InputProblem(ValueError):\n    pass\ndef source():\n    yield 'ready'\n    raise InputProblem('item unavailable')\noptions = {'monotonic': True} if 'monotonic' in signature(extract).parameters else {}\ntry:\n    print(list(extract(source(), [1], **options)))\nexcept ValueError as error:\n    print(type(error).__name__, str(error))",
+        "base_output": "InputProblem item unavailable",
+        "head_output": "ValueError Invalid index: 1"
+      },
+      "repository_url": "https://github.com/more-itertools/more-itertools",
+      "basis": "Issue #1273 reports ValueError subclasses from a source iterator being replaced in the optimized monotonic path. The probe distinguishes the original exception from the index error."
+    },
+    {
+      "id": "click-callable-default-regression",
+      "repo": "../../.task_outputs/repo-agent/upstream-click",
+      "repository_url": "https://github.com/pallets/click",
+      "base": "bbe1eb6d41f54bd49690a5c385b0895d061a76c1",
+      "head": "06847da9126a99c88bf347adf213d33bfe4e4af2",
+      "source": "https://github.com/pallets/click/issues/3121",
+      "basis": "PR #3225 corrects the regression introduced by aligning default=True to flag_value in __init__. CliRunner exercises how the callable object is subsequently treated as a lazy default.",
+      "expected": [
+        {
+          "path": "src/click/core.py",
+          "start_line": 2748,
+          "end_line": 2751,
+          "required_term_groups": [
+            [
+              "callable",
+              "constructor",
+              "可调用",
+              "构造"
+            ],
+            [
+              "default",
+              "omitted",
+              "缺省",
+              "默认",
+              "未传"
+            ]
+          ],
+          "trigger": "Omit a flag with default=True and a callable flag_value.",
+          "base_behavior": "The option completes without invoking the flag_value constructor.",
+          "head_behavior": "The callable becomes the stored default and is invoked when the flag is omitted."
+        }
+      ],
+      "reproduction": {
+        "source": "import click\nfrom click.testing import CliRunner\n\nclass Marker:\n    def __init__(self):\n        raise RuntimeError(\"flag constructor called\")\n\n@click.command()\n@click.option(\"--mode\", flag_value=Marker, type=click.UNPROCESSED, default=True)\ndef cli(mode):\n    click.echo(\"received\")\n\nresult = CliRunner().invoke(cli)\nprint(result.exit_code, type(result.exception).__name__)",
+        "base_output": "0 NoneType",
+        "head_output": "1 RuntimeError"
+      }
+    },
+    {
+      "id": "more-seekable-fix-control",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "repository_url": "https://github.com/more-itertools/more-itertools",
+      "base": "1da45ae4b61a832ed080f08a8833784aad0a9534",
+      "head": "b5e3886a37209bb880f17d82fbf4ba00ece0e41e",
+      "source": "https://github.com/more-itertools/more-itertools/pull/1269",
+      "basis": "The upstream fix preserves the next item after peek with maxlen=0 and leaves ordinary cached peeking unchanged.",
+      "expected": [],
+      "reproduction": {
+        "source": "from more_itertools import seekable\nfor limit in (0, 2):\n    values = seekable(iter([3, 7]), maxlen=limit)\n    print(values.peek(), next(values))",
+        "base_output": "3 7\n3 3",
+        "head_output": "3 3\n3 3"
+      }
+    },
+    {
+      "id": "more-value-chain-fix-control",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "repository_url": "https://github.com/more-itertools/more-itertools",
+      "base": "a826a4e09e3f2782822c71da6670e9275735ad3e",
+      "head": "d92f081a089714e0aa92434c797fdd1a06da1290",
+      "source": "https://github.com/more-itertools/more-itertools/pull/1251",
+      "basis": "The repair preserves exceptions thrown after iteration starts. Ordinary mixed scalar and iterable arguments still expand.",
+      "expected": [],
+      "reproduction": {
+        "source": "from more_itertools import value_chain\ndef broken():\n    yield 1\n    raise TypeError(\"broken iterator\")\nvalues = value_chain(broken(), 2)\nprint(next(values))\ntry:\n    print(type(next(values)).__name__)\nexcept TypeError as exc:\n    print(type(exc).__name__, str(exc))\nprint(list(value_chain(3, [4, 5], \"end\")))",
+        "base_output": "1\ngenerator\n[3, 4, 5, 'end']",
+        "head_output": "1\nTypeError broken iterator\n[3, 4, 5, 'end']"
+      }
+    }
+  ],
+  "fixes": [
+    {
+      "id": "humanize-intcomma",
+      "confirmed_contract": true,
+      "repo": "../../.task_outputs/repo-agent/upstream-humanize",
+      "commit": "14965a74953eb5119859975e7c452a04b481cdae",
+      "reference_fix": "984526c02448110a8392dde3f5e26096dfd7c729",
+      "source": "https://github.com/python-humanize/humanize/pull/392",
+      "issue": "intcomma() should group arbitrarily large Python integers into thousands without losing digits or raising OverflowError, while retaining the existing formatting for ordinary numbers and decimals.",
+      "fail_to_pass": [
+        "test_bear_visible.py::test_arbitrary_precision_integer"
+      ],
+      "pass_to_pass": [
+        "test_bear_visible.py::test_group_existing_integer",
+        "tests/test_number.py::test_intcomma"
+      ],
+      "visible_test_patch": "formal-tests/humanize-intcomma-visible.patch",
+      "grade_fail_to_pass": [
+        "test_bear_grading.py::test_signed_arbitrary_precision_integer"
+      ],
+      "grade_pass_to_pass": [
+        "test_bear_grading.py::test_keep_decimal_digits"
+      ],
+      "test_patch": "humanize-intcomma-grading.patch",
+      "repository_url": "https://github.com/python-humanize/humanize",
+      "failure_terms": [
+        "overflowerror",
+        "too large",
+        "digits"
+      ]
+    },
+    {
+      "id": "humanize-fractional",
+      "confirmed_contract": true,
+      "repo": "../../.task_outputs/repo-agent/upstream-humanize",
+      "commit": "e1a5c7c9efe9f82edc89a2df8c2b599516a87dcb",
+      "reference_fix": "08cf2c3026cfd7c553e397e1d91ea069eb2a4978",
+      "source": "https://github.com/python-humanize/humanize/pull/354",
+      "issue": "When fractional() approximates the input as a whole number, render that integer without a denominator. Preserve the existing representation for genuine fractions and mixed numbers.",
+      "fail_to_pass": [
+        "test_bear_visible.py::test_round_to_next_integer"
+      ],
+      "pass_to_pass": [
+        "test_bear_visible.py::test_keep_mixed_number",
+        "tests/test_number.py::test_fractional[1.5-1 1/2]",
+        "tests/test_number.py::test_fractional[-2.5--2 1/2]"
+      ],
+      "visible_test_patch": "formal-tests/humanize-fractional-visible.patch",
+      "grade_fail_to_pass": [
+        "test_bear_grading.py::test_round_negative_to_whole"
+      ],
+      "grade_pass_to_pass": [
+        "test_bear_grading.py::test_keep_negative_proper_fraction"
+      ],
+      "test_patch": "humanize-fractional-grading.patch",
+      "repository_url": "https://github.com/python-humanize/humanize",
+      "failure_terms": [
+        "/1"
+      ]
+    },
+    {
+      "id": "click-optional-value",
+      "confirmed_contract": true,
+      "repo": "../../.task_outputs/repo-agent/upstream-click",
+      "commit": "7f7bbe4569ea68e8dabee232eade069ef3310aea",
+      "reference_fix": "ebcd548d50662bc8fa4f8b9ec7fe13cb8310bfaa",
+      "source": "https://github.com/pallets/click/issues/3084",
+      "issue": "A typed option with is_flag=False, a default, and a flag_value should use the default when omitted, the flag_value when given with no value, and the converted value when given with a value.",
+      "fail_to_pass": [
+        "test_bear_visible.py::test_use_fallback_when_value_is_omitted"
+      ],
+      "pass_to_pass": [
+        "test_bear_visible.py::test_use_default_when_option_is_omitted",
+        "tests/test_options.py::test_option_names"
+      ],
+      "visible_test_patch": "click-optional-value-visible.patch",
+      "grade_fail_to_pass": [
+        "test_bear_grading.py::test_apply_fallback_before_another_option"
+      ],
+      "grade_pass_to_pass": [
+        "test_bear_grading.py::test_keep_explicit_numeric_value"
+      ],
+      "test_patch": "click-optional-value-grading.patch",
+      "repository_url": "https://github.com/pallets/click",
+      "failure_terms": [
+        "json",
+        "4 true"
+      ]
+    },
+    {
+      "id": "click-boolean-default",
+      "confirmed_contract": true,
+      "repo": "../../.task_outputs/repo-agent/upstream-click",
+      "commit": "60cad4ad6583bf885c62d6f4597f3555d1ee1a0f",
+      "reference_fix": "8c95c73bd5ef89eac638f85f1904a104ba4b1a32",
+      "source": "https://github.com/pallets/click/issues/3111",
+      "issue": "For a Boolean flag with default=True and flag_value=False, leaving the flag off the command line should yield True. Passing it should still set False.",
+      "fail_to_pass": [
+        "test_bear_visible.py::test_default_keeps_saving_enabled"
+      ],
+      "pass_to_pass": [
+        "test_bear_visible.py::test_explicit_option_disables_saving",
+        "tests/test_options.py::test_show_default_boolean_flag_name"
+      ],
+      "visible_test_patch": "click-boolean-default-visible.patch",
+      "grade_fail_to_pass": [
+        "test_bear_grading.py::test_unrelated_options_leave_default_true"
+      ],
+      "grade_pass_to_pass": [
+        "test_bear_grading.py::test_explicit_false_with_another_option"
+      ],
+      "test_patch": "click-boolean-default-grading.patch",
+      "repository_url": "https://github.com/pallets/click",
+      "failure_terms": [
+        "saved",
+        "true"
+      ]
+    },
+    {
+      "id": "click-missing-envvar-hint",
+      "repo": "../../.task_outputs/repo-agent/upstream-click",
+      "repository_url": "https://github.com/pallets/click",
+      "commit": "c88f333de440c5066ff563f784a6561f4713cf78",
+      "reference_fix": "0be2bd385064053bb75f92db317de128db729d52",
+      "source": "https://github.com/pallets/click/pull/2972",
+      "issue": "Do not mention an environment variable in the error for a missing required option when no environment variable is configured. Keep the hint for configured options and respect show_envvar=False.",
+      "failure_terms": [
+        "the missing option must omit the unconfigured envvar hint"
+      ],
+      "fail_to_pass": [
+        "test_bear_click_missing_envvar_hint_visible.py::test_defect"
+      ],
+      "pass_to_pass": [
+        "test_bear_click_missing_envvar_hint_visible.py::test_existing_contract",
+        "tests/test_options.py::test_missing_required_flag",
+        "tests/test_options.py::test_missing_choice"
+      ],
+      "visible_test_patch": "formal-tests/click-missing-envvar-hint-visible.patch",
+      "grade_fail_to_pass": [
+        "test_bear_click_missing_envvar_hint_heldout.py::test_defect"
+      ],
+      "grade_pass_to_pass": [
+        "test_bear_click_missing_envvar_hint_heldout.py::test_existing_contract"
+      ],
+      "test_patch": "formal-tests/click-missing-envvar-hint-hidden.patch"
+    },
+    {
+      "id": "click-callable-flag-value",
+      "repo": "../../.task_outputs/repo-agent/upstream-click",
+      "repository_url": "https://github.com/pallets/click",
+      "commit": "ae46cfd6bc997804893adc799589248eadcdbc29",
+      "reference_fix": "5850ef97230f84c74d0234ab0f30f23b398a6eee",
+      "source": "https://github.com/pallets/click/pull/3225",
+      "issue": "When an option's default=True aligns to a callable flag_value, return that object unchanged when the flag is omitted. Explicit flag activation and callable defaults supplied by the application should retain their existing behavior.",
+      "failure_terms": [
+        "flag_value must stay callable"
+      ],
+      "fail_to_pass": [
+        "test_bear_click_callable_flag_value_visible.py::test_defect"
+      ],
+      "pass_to_pass": [
+        "test_bear_click_callable_flag_value_visible.py::test_existing_contract",
+        "tests/test_defaults.py::test_basic_defaults",
+        "tests/test_defaults.py::test_default_map_source"
+      ],
+      "visible_test_patch": "formal-tests/click-callable-flag-value-visible.patch",
+      "grade_fail_to_pass": [
+        "test_bear_click_callable_flag_value_heldout.py::test_defect"
+      ],
+      "grade_pass_to_pass": [
+        "test_bear_click_callable_flag_value_heldout.py::test_existing_contract"
+      ],
+      "test_patch": "formal-tests/click-callable-flag-value-hidden.patch"
+    },
+    {
+      "id": "humanize-intword-rollover",
+      "repo": "../../.task_outputs/repo-agent/upstream-humanize",
+      "repository_url": "https://github.com/python-humanize/humanize",
+      "commit": "f971127ce7e7770d3ff5be05cfc484bdf9302e04",
+      "reference_fix": "ca892b368a535a79cc5e2181d052245b94fd6652",
+      "source": "https://github.com/python-humanize/humanize/pull/346",
+      "issue": "intword should carry into the next unit when a formatted mantissa rounds to one thousand, including at large magnitudes. Preserve units and configured precision at values that do not round across a boundary.",
+      "failure_terms": [
+        "must carry to the next unit"
+      ],
+      "fail_to_pass": [
+        "test_bear_humanize_intword_rollover_visible.py::test_defect"
+      ],
+      "pass_to_pass": [
+        "test_bear_humanize_intword_rollover_visible.py::test_existing_contract",
+        "tests/test_number.py::test_intword",
+        "tests/test_number.py::test_intword_powers"
+      ],
+      "visible_test_patch": "formal-tests/humanize-intword-rollover-visible.patch",
+      "grade_fail_to_pass": [
+        "test_bear_humanize_intword_rollover_heldout.py::test_defect"
+      ],
+      "grade_pass_to_pass": [
+        "test_bear_humanize_intword_rollover_heldout.py::test_existing_contract"
+      ],
+      "test_patch": "formal-tests/humanize-intword-rollover-hidden.patch"
+    },
+    {
+      "id": "humanize-metric-significant-digits",
+      "repo": "../../.task_outputs/repo-agent/upstream-humanize",
+      "repository_url": "https://github.com/python-humanize/humanize",
+      "commit": "984526c02448110a8392dde3f5e26096dfd7c729",
+      "reference_fix": "e46732ed235019682b7bfc6c44443e247b332e95",
+      "source": "https://github.com/python-humanize/humanize/pull/359",
+      "issue": "metric should respect the requested significant digits when the mantissa rounds up within the same prefix. Preserve ordinary unit rendering and carry into a larger prefix when appropriate.",
+      "failure_terms": [
+        "mantissa must respect"
+      ],
+      "fail_to_pass": [
+        "test_bear_humanize_metric_significant_digits_visible.py::test_defect"
+      ],
+      "pass_to_pass": [
+        "test_bear_humanize_metric_significant_digits_visible.py::test_existing_contract",
+        "tests/test_number.py::test_scientific"
+      ],
+      "visible_test_patch": "formal-tests/humanize-metric-significant-digits-visible.patch",
+      "grade_fail_to_pass": [
+        "test_bear_humanize_metric_significant_digits_heldout.py::test_defect"
+      ],
+      "grade_pass_to_pass": [
+        "test_bear_humanize_metric_significant_digits_heldout.py::test_existing_contract"
+      ],
+      "test_patch": "formal-tests/humanize-metric-significant-digits-hidden.patch"
+    },
+    {
+      "id": "more-value-chain-propagates-typeerror",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "repository_url": "https://github.com/more-itertools/more-itertools",
+      "commit": "a826a4e09e3f2782822c71da6670e9275735ad3e",
+      "reference_fix": "d92f081a089714e0aa92434c797fdd1a06da1290",
+      "source": "https://github.com/more-itertools/more-itertools/pull/1251",
+      "issue": "value_chain should propagate a TypeError raised after it starts consuming an iterable. Preserve scalar handling for arguments that cannot be iterated at all.",
+      "failure_terms": [
+        "iteration error was swallowed"
+      ],
+      "fail_to_pass": [
+        "test_bear_more_value_chain_propagates_typeerror_visible.py::test_defect"
+      ],
+      "pass_to_pass": [
+        "test_bear_more_value_chain_propagates_typeerror_visible.py::test_existing_contract",
+        "tests/test_more.py::ValueChainTests::test_simple",
+        "tests/test_more.py::ValueChainTests::test_more"
+      ],
+      "visible_test_patch": "formal-tests/more-value-chain-propagates-typeerror-visible.patch",
+      "grade_fail_to_pass": [
+        "test_bear_more_value_chain_propagates_typeerror_heldout.py::test_defect"
+      ],
+      "grade_pass_to_pass": [
+        "test_bear_more_value_chain_propagates_typeerror_heldout.py::test_existing_contract"
+      ],
+      "test_patch": "formal-tests/more-value-chain-propagates-typeerror-hidden.patch"
+    },
+    {
+      "id": "more-seekable-peek-zero-cache",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "repository_url": "https://github.com/more-itertools/more-itertools",
+      "commit": "1da45ae4b61a832ed080f08a8833784aad0a9534",
+      "reference_fix": "b5e3886a37209bb880f17d82fbf4ba00ece0e41e",
+      "source": "https://github.com/more-itertools/more-itertools/pull/1269",
+      "issue": "A seekable iterator with maxlen=0 should keep the next element available after peek without retaining a backwards seek cache. Preserve normal peeking and exhausted-input behavior.",
+      "failure_terms": [
+        "peek must not consume an item"
+      ],
+      "fail_to_pass": [
+        "test_bear_more_seekable_peek_zero_cache_visible.py::test_defect"
+      ],
+      "pass_to_pass": [
+        "test_bear_more_seekable_peek_zero_cache_visible.py::test_existing_contract",
+        "tests/test_more.py::SeekableTest::test_exhaustion_reset",
+        "tests/test_more.py::SeekableTest::test_partial_reset"
+      ],
+      "visible_test_patch": "formal-tests/more-seekable-peek-zero-cache-visible.patch",
+      "grade_fail_to_pass": [
+        "test_bear_more_seekable_peek_zero_cache_heldout.py::test_defect"
+      ],
+      "grade_pass_to_pass": [
+        "test_bear_more_seekable_peek_zero_cache_heldout.py::test_existing_contract"
+      ],
+      "test_patch": "formal-tests/more-seekable-peek-zero-cache-hidden.patch"
+    },
+    {
+      "id": "more-one-only-falsey-exception",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "repository_url": "https://github.com/more-itertools/more-itertools",
+      "commit": "4ebeea3e569388911a0bec740092f3cf996d79f3",
+      "reference_fix": "b2f3aff7633057d234ec9186c18a53f4df306d08",
+      "source": "https://github.com/more-itertools/more-itertools/pull/1279",
+      "issue": "one and only must honor a configured exception even when its truth value is false. Keep default exceptions and caller-supplied custom behavior otherwise.",
+      "failure_terms": [
+        "must raise the supplied exception"
+      ],
+      "fail_to_pass": [
+        "test_bear_more_one_only_falsey_exception_visible.py::test_defect"
+      ],
+      "pass_to_pass": [
+        "test_bear_more_one_only_falsey_exception_visible.py::test_existing_contract",
+        "tests/test_more.py::OneTests::test_too_long",
+        "tests/test_more.py::OnlyTests::test_custom_exception"
+      ],
+      "visible_test_patch": "formal-tests/more-one-only-falsey-exception-visible.patch",
+      "grade_fail_to_pass": [
+        "test_bear_more_one_only_falsey_exception_heldout.py::test_defect"
+      ],
+      "grade_pass_to_pass": [
+        "test_bear_more_one_only_falsey_exception_heldout.py::test_existing_contract"
+      ],
+      "test_patch": "formal-tests/more-one-only-falsey-exception-hidden.patch"
+    },
+    {
+      "id": "more-all-unique-falsey-key",
+      "repo": "../../.task_outputs/repo-agent/upstream-more-itertools",
+      "repository_url": "https://github.com/more-itertools/more-itertools",
+      "commit": "0fcdde9cce8bfdc3ba5e84711a990a32b74564a4",
+      "reference_fix": "c0ede7fcd50340170bc7f428b7b658f6e767a34c",
+      "source": "https://github.com/more-itertools/more-itertools/pull/1311",
+      "issue": "all_unique should apply the provided callable key even if its truth value is false. Preserve behavior without a key and when keys are non-hashable.",
+      "failure_terms": [
+        "the falsey callable key must be used"
+      ],
+      "fail_to_pass": [
+        "test_bear_more_all_unique_falsey_key_visible.py::test_defect"
+      ],
+      "pass_to_pass": [
+        "test_bear_more_all_unique_falsey_key_visible.py::test_existing_contract",
+        "tests/test_more.py::AllUniqueTests::test_partially_hashable",
+        "tests/test_more.py::AllUniqueTests::test_key"
+      ],
+      "visible_test_patch": "formal-tests/more-all-unique-falsey-key-visible.patch",
+      "grade_fail_to_pass": [
+        "test_bear_more_all_unique_falsey_key_heldout.py::test_defect"
+      ],
+      "grade_pass_to_pass": [
+        "test_bear_more_all_unique_falsey_key_heldout.py::test_existing_contract"
+      ],
+      "test_patch": "formal-tests/more-all-unique-falsey-key-hidden.patch"
+    }
+  ]
+}

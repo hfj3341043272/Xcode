@@ -1,0 +1,16 @@
+diff --git a/test_bear_more_seekable_peek_zero_cache_heldout.py b/test_bear_more_seekable_peek_zero_cache_heldout.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_more_seekable_peek_zero_cache_heldout.py
+@@ -0,0 +1,11 @@
++from more_itertools import seekable
++
++def test_defect():
++    iterator = seekable((number for number in (4, 5)), maxlen=0)
++    assert bool(iterator)
++    assert list(iterator) == [4, 5], "peek must not consume an item during a truthiness check"
++
++def test_existing_contract():
++    iterator = seekable([], maxlen=0)
++    assert iterator.peek("end") == "end"
++    assert not iterator

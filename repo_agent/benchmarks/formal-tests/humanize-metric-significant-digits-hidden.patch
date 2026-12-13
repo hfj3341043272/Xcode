@@ -1,0 +1,21 @@
+diff --git a/test_bear_humanize_metric_significant_digits_heldout.py b/test_bear_humanize_metric_significant_digits_heldout.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_humanize_metric_significant_digits_heldout.py
+@@ -0,0 +1,16 @@
++import sys
++from types import ModuleType
++
++# An uninstalled upstream source snapshot lacks its build-generated version.
++version = ModuleType("humanize._version")
++version.__version__ = "0+benchmark"
++sys.modules.setdefault(version.__name__, version)
++
++from humanize import metric
++
++def test_defect():
++    assert metric(-9.999, "", 2) == "-10", "Mantissa must respect two significant digits for negative numbers"
++
++def test_existing_contract():
++    assert metric(12345, "", 6) == "12.3450 k"
++    assert metric(999.4) == "999"
