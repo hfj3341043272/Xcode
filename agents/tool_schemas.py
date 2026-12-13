@@ -65,7 +65,7 @@ class ReviewDiffArgs(ToolArgs):
     source_line: Positive | None = Field(None, description="Read source near this line on the selected side.")
     side: Literal["old", "new"] = Field("new", description="Source revision to read when source_line is set.")
     definition: bool = Field(False, description="Read the enclosing Python function or class instead of a line window.")
-    callers: bool = Field(False, description="Find candidate call sites for the Python definition.")
+    callers: bool = Field(False, description="Include callers and bounded cross-file attribute candidates. definition=true alone shows file-local data uses.")
 
     @model_validator(mode="after")
     def check_source_window(self) -> ReviewDiffArgs:

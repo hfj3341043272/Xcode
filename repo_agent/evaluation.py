@@ -1,115 +1,30 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from dataclasses import replace
 import hashlib
 from itertools import product
 import json
 from pathlib import Path
 import shutil
-from typing import Annotated, Callable, Literal
-
-from pydantic import BaseModel, ConfigDict, Field
+from time import monotonic
+from typing import Callable
 
 from agents.agent import RequestBudget
 from agents.storage import atomic_write_bytes
 
+from .benchmark import (
+    NON_TRAINING_SPLITS, Expected, Manifest, ReviewCase, _fix_inputs, _load_manifest,
+    benchmark_probe_runner, test_instances, validate_cases, validate_manifest,
+)
+from .evaluation_experiments import REVIEW_GROUPS, compare_evaluations, review_diagnostics, review_metrics
+from .evaluation_report import write_summary
 from .fix import TestPlan, check_tests, correct_baseline, fix
-from .review import changed_line_ranges, read_review, review
+from .review import read_review, review
 from .runtime import Model, Run, provider_error
 from .sandbox import PytestRunner
-from .test_preparation import prepare_tests
-from .workspace import Repository, RepositoryError, git
-
-
-class ManifestRow(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-
-TermGroup = Annotated[list[Annotated[str, Field(min_length=1)]], Field(min_length=1)]
-
-
-class Expected(ManifestRow):
-    path: str
-    start_line: Annotated[int, Field(gt=0)]
-    end_line: Annotated[int, Field(gt=0)]
-    side: Literal["old", "new"] = "new"
-    severity: Literal["high", "medium", "low"] | None = None
-    any_terms: list[str] = Field(default_factory=list)
-    required_term_groups: list[TermGroup] = Field(default_factory=list)
-    trigger: str | None = None
-    base_behavior: str | None = None
-    head_behavior: str | None = None
-
-
-class Reproduction(ManifestRow):
-    source: Annotated[str, Field(min_length=1, max_length=4000)]
-    base_output: str
-    head_output: str
-
-
-class ReviewCase(ManifestRow):
-    id: str
-    repo: Path
-    base: str
-    head: str
-    source: str
-    focus: str = "correctness and regressions"
-    expected: list[Expected]
-    reproduction: Reproduction | None = None
-
-
-class FixCase(ManifestRow):
-    id: str
-    repo: Path
-    commit: str
-    base: str | None = None
-    confirmed_contract: bool = False
-    source: str
-    issue: str
-    fail_to_pass: tuple[str, ...]
-    pass_to_pass: tuple[str, ...]
-    visible_test_patch: Path | None = None
-    grade_fail_to_pass: tuple[str, ...] | None = None
-    grade_pass_to_pass: tuple[str, ...] | None = None
-    test_patch: Path | None = None
-    reference_fix: str | None = None
-
-
-class Manifest(ManifestRow):
-    name: str
-    kind: Literal["development", "formal"]
-    split: Literal["development", "validation", "holdout"] | None = None
-    reviews: list[ReviewCase] = Field(default_factory=list)
-    fixes: list[FixCase] = Field(default_factory=list)
-
-
-REVIEW_GROUPS = ("no_skill", "baseline", "evolved")
-
-
-def _load_manifest(path: Path, case_ids: tuple[str, ...] = ()) -> Manifest:
-    manifest = Manifest.model_validate_json(path.read_text(encoding="utf-8"))
-    available = [case.id for case in [*manifest.reviews, *manifest.fixes]]
-    if not available or len(available) != len(set(available)):
-        raise ValueError("The evaluation manifest needs at least one case and unique case IDs.")
-    for case in manifest.reviews:
-        if any(gold.start_line > gold.end_line for gold in case.expected):
-            raise ValueError(f"Invalid expected line range in {case.id}.")
-    if case_ids:
-        selected = set(case_ids)
-        if unknown := selected.difference(available):
-            raise ValueError(f"Unknown evaluation case IDs {', '.join(sorted(unknown))}.")
-        manifest.reviews = [case for case in manifest.reviews if case.id in selected]
-        manifest.fixes = [case for case in manifest.fixes if case.id in selected]
-    return manifest
-
-
-def _fix_inputs(case: FixCase, root: Path) -> tuple[TestPlan, TestPlan, bytes, bytes]:
-    training = TestPlan(case.fail_to_pass, case.pass_to_pass)
-    grading = TestPlan(case.grade_fail_to_pass or case.fail_to_pass, case.grade_pass_to_pass or case.pass_to_pass)
-    visible = (root / case.visible_test_patch).read_bytes() if case.visible_test_patch else b""
-    hidden = (root / case.test_patch).read_bytes() if case.test_patch else visible
-    return training, grading, visible, hidden
+from .workspace import Repository, RepositoryError
 
 
 def _runtime_signature() -> str:
@@ -121,127 +36,6 @@ def _runtime_signature() -> str:
             digest.update(path.read_text(encoding="utf-8").encode("utf-8") + b"\0")
     digest.update((root / "requirements.txt").read_text(encoding="utf-8").encode("utf-8"))
     return digest.hexdigest()
-
-
-async def validate_manifest(
-    manifest_path: Path, *, output: Path, runner: PytestRunner | None,
-    progress: Callable[[dict], None] | None = None, case_ids: tuple[str, ...] = (),
-    probe_runner: PytestRunner | None = None,
-) -> tuple[Path, dict]:
-    manifest = _load_manifest(manifest_path, case_ids)
-    if manifest.fixes and runner is None:
-        raise ValueError("Fix validation requires --image or --local-tests.")
-    root = manifest_path.resolve().parent
-    run = Run(output, "eval_validation", dataset=manifest.name, kind=manifest.kind,
-              environment=runner.describe() if runner else None,
-              review_environment=probe_runner.describe() if probe_runner else None)
-    rows = []
-
-    def save() -> dict:
-        report = {**run.details, "cases": rows}
-        run.write("validation.json", report)
-        return report
-
-    try:
-        for case in [*manifest.reviews, *manifest.fixes]:
-            row = {"id": case.id, "source": case.source, "status": "invalid"}
-            try:
-                repo = Repository(root / case.repo)
-                if isinstance(case, ReviewCase):
-                    _validate_review(case, repo, row)
-                    if case.reproduction:
-                        if probe_runner is None:
-                            row["reproduction"] = "pending"
-                        else:
-                            await _validate_reproduction(case.reproduction, repo, row, probe_runner)
-                else:
-                    assert runner is not None
-                    await _validate_fix(case, root, repo, runner, run, row, len(rows) + 1)
-            except (RepositoryError, ValueError, OSError) as exc:
-                row["reason"] = str(exc)
-            else:
-                row["status"] = "valid"
-            rows.append(row)
-            save()
-            if progress:
-                progress(row)
-    except asyncio.CancelledError:
-        run.finish("interrupted")
-        save()
-        raise
-    except Exception:
-        run.finish("failed")
-        save()
-        raise
-    valid = sum(row["status"] == "valid" for row in rows)
-    run.finish("complete" if valid == len(rows) else "failed", valid=valid, total=len(rows))
-    return run.path, save()
-
-
-async def _validate_reproduction(case: Reproduction, repo: Repository, row: dict, runner: PytestRunner) -> None:
-    observations = {}
-    row["reproduction"] = observations
-    for side, revision, expected in (("base", row["merge_base"], case.base_output), ("head", row["head"], case.head_output)):
-        with repo.snapshot(revision, exclude_protected=True) as snapshot:
-            result = await runner.run_probe(snapshot.path, case.source)
-        observations[side] = {"expected": expected, **result}
-        if result["outcome"] != "completed" or result["exit_code"] != 0 or result["shortened"] or result["output"].strip() != expected:
-            raise ValueError(f"The pinned {side} reproduction differs from the expected observation.")
-
-
-def _validate_review(case: ReviewCase, repo: Repository, row: dict) -> None:
-    base, head = repo.commit(case.base), repo.commit(case.head)
-    ancestor = repo.merge_base(base, head)
-    paths = repo.changed_paths(ancestor, head)
-    row.update(mode="review", base=base, head=head, merge_base=ancestor,
-               changed_paths=paths, expected_findings=len(case.expected))
-    if not paths:
-        raise ValueError("Review contains no changed paths.")
-    changes = repo.changes(ancestor, head)
-    for gold in case.expected:
-        change = next((item for item in changes
-                       if gold.path == (item.old_path if gold.side == "old" else item.new_path)), None)
-        if change is not None:
-            diff = repo.diff(ancestor, head, change.path, context=0, old_path=change.old_path)
-            lines = changed_line_ranges(diff, gold.side)
-            if any(lines.start <= gold.end_line and gold.start_line < lines.stop for lines in lines):
-                continue
-            if change.status == "renamed" and gold.start_line == 1 and not list(changed_line_ranges(diff, gold.side)):
-                continue
-        raise ValueError(f"Expected finding {gold.path}:{gold.start_line}-{gold.end_line} misses the {gold.side} diff.")
-
-
-async def _validate_fix(
-    case: FixCase, root: Path, repo: Repository, runner: PytestRunner, run: Run, row: dict, index: int,
-) -> None:
-    commit = repo.commit(case.commit)
-    reference = repo.commit(case.reference_fix) if case.reference_fix else None
-    row.update(mode="fix", commit=commit, reference_fix=reference, checks={})
-    reference_patch = b""
-    if reference is not None:
-        if repo.merge_base(commit, reference) != commit:
-            raise ValueError("Reference must descend from the baseline commit.")
-        reference_patch = git(repo.path, "diff", "--binary", "--full-index", "--no-ext-diff",
-                              "--no-textconv", "--no-renames", commit, reference, "--")
-        if not reference_patch:
-            raise ValueError("Reference patch is empty.")
-
-    training, grading, visible, held_out = _fix_inputs(case, root)
-    plans = [("visible", training, visible)]
-    if (grading, held_out) != (training, visible):
-        plans.append(("grading", grading, held_out))
-    for stage, plan, test_patch in plans:
-        phase = f"{index:02}-{stage}"
-        baseline = await check_tests(repo, commit, plan, runner, run, phase + "-baseline", test_patch=test_patch)
-        check = row["checks"][stage] = {"baseline": baseline}
-        if not correct_baseline(baseline):
-            raise ValueError(f"The {stage} baseline does not reproduce the expected failing and passing tests.")
-        if reference_patch:
-            patched = await check_tests(repo, commit, plan, runner, run, phase + "-reference",
-                                        patch=reference_patch, test_patch=test_patch)
-            check["reference"] = patched
-            if not all(item["outcome"] == "passed" for item in patched):
-                raise ValueError(f"The {stage} tests did not all pass with the reference patch.")
 
 
 def grade_review(report: dict, expected: list[Expected]) -> dict:
@@ -265,20 +59,7 @@ def grade_review(report: dict, expected: list[Expected]) -> dict:
 
     differences = [[mismatches(finding, gold) for gold in expected] for finding in findings]
     overlaps = [[index for index, fields in enumerate(row) if not fields] for row in differences]
-    assigned: dict[int, int] = {}
-
-    def assign(finding_index: int, seen: set[int]) -> bool:
-        for expected_index in overlaps[finding_index]:
-            if expected_index in seen:
-                continue
-            seen.add(expected_index)
-            if expected_index not in assigned or assign(assigned[expected_index], seen):
-                assigned[expected_index] = finding_index
-                return True
-        return False
-
-    for index in range(len(findings)):
-        assign(index, set())
+    assigned = _one_to_one(overlaps)
     matched_findings = set(assigned.values())
     unmatched = []
     for index, finding in enumerate(findings):
@@ -297,48 +78,33 @@ def grade_review(report: dict, expected: list[Expected]) -> dict:
     }
 
 
+def _one_to_one(overlaps: list[list[int]]) -> dict[int, int]:
+    assigned: dict[int, int] = {}
+
+    def assign(finding_index: int, seen: set[int]) -> bool:
+        for expected_index in overlaps[finding_index]:
+            if expected_index in seen:
+                continue
+            seen.add(expected_index)
+            if expected_index not in assigned or assign(assigned[expected_index], seen):
+                assigned[expected_index] = finding_index
+                return True
+        return False
+
+    for index in range(len(overlaps)):
+        assign(index, set())
+    return assigned
+
+
 def _ratio(numerator: int, denominator: int) -> float | None:
     return numerator / denominator if denominator else None
 
 
-def _rule_summary(reviews: list[dict]) -> dict:
-    usage = {}
-    independent = {"confirmed", "rejected", "insufficient_evidence", "duplicate"}
-    for row in reviews:
-        current = set(row.get("rules_loaded", ()))
-        for rule in current:
-            counts = usage.setdefault(rule, {
-                "loaded": 0, "linked": 0, "matched": 0, "unmatched": 0,
-                "estimated_prompt_tokens": 0, "last_loaded_at": None,
-                **dict.fromkeys(sorted(independent), 0),
-            })
-            counts["loaded"] += 1
-            details = row.get("rule_loads", {}).get(rule, {})
-            counts["estimated_prompt_tokens"] += details.get("estimated_prompt_tokens", 0)
-            if loaded_at := details.get("loaded_at"):
-                counts["last_loaded_at"] = max(counts["last_loaded_at"] or loaded_at, loaded_at)
-        hits = {match["finding"] for match in row.get("matches", [])}
-        unmatched = {item["finding"] for item in row.get("unmatched_findings", [])}
-        links = {**row.get("finding_rules", {}), **row.get("unconfirmed_finding_rules", {})}
-        for finding, rules in links.items():
-            verdict = row.get("finding_verdicts", {}).get(finding)
-            for rule in current.intersection(rules):
-                counts = usage[rule]
-                counts["linked"] += 1
-                counts["matched"] += finding in hits
-                counts["unmatched"] += finding in unmatched
-                if verdict in independent:
-                    counts[verdict] += 1
-    for counts in usage.values():
-        counts["precision_when_cited"] = _ratio(counts["matched"], counts["matched"] + counts["unmatched"])
-    return usage
-
-
-def summarize(rows: list[dict]) -> dict:
+def summarize(rows: list[dict], *, formal: bool = False, experiments: bool = False) -> dict:
     summary = {"review": {}, "fix": {}}
     for group in dict.fromkeys(row["group"] for row in rows if row["mode"] == "review"):
         reviews = [row for row in rows if row["mode"] == "review" and row["group"] == group]
-        graded = [row for row in reviews if row["status"] != "provider_error"]
+        graded = reviews if formal else [row for row in reviews if row["status"] != "provider_error"]
         tp, fp, fn = (sum(row[key] for row in graded) for key in ("tp", "fp", "fn"))
         complete = sum(row["status"] == "complete" for row in reviews)
         completed = [row for row in reviews if row["status"] == "complete"]
@@ -349,49 +115,49 @@ def summarize(rows: list[dict]) -> dict:
             "tasks": len(reviews), "complete": complete, "complete_rate": _ratio(complete, len(reviews)),
             "partial": sum(row["status"] == "partial" for row in reviews),
             "failed": sum(row["status"] == "failed" for row in reviews),
-            "provider_errors": len(reviews) - len(graded),
+            "provider_errors": sum(row["status"] == "provider_error" for row in reviews),
+            "status_counts": dict(Counter(row["status"] for row in reviews)),
             "tp": tp, "fp": fp, "fn": fn, "precision": _ratio(tp, tp + fp), "recall": _ratio(tp, tp + fn),
+            "findings": tp + fp, "known_defects": tp + fn,
             "f1": _ratio(2 * tp, 2 * tp + fp + fn),
             "end_to_end_recall": _ratio(sum(row["tp"] for row in completed),
                                         sum(row["tp"] + row["fn"] for row in reviews)),
             "diff_coverage": _ratio(sum(row.get("files_reviewed", 0) for row in reviews),
                                     sum(row.get("changed_files", 0) for row in reviews)),
-            "clean_reviewed": len(clean), "clean_false_positive_rate": _ratio(sum(row["fp"] > 0 for row in clean), len(clean)),
+            "clean_cases": sum(row["clean"] for row in reviews), "clean_reviewed": len(clean),
+            "clean_with_findings": sum(row["fp"] > 0 for row in clean),
+            "clean_false_positive_rate": _ratio(sum(row["fp"] > 0 for row in clean), len(clean)),
             "usage_recorded": len(usage),
             "usage": {key: sum(item[key] for item in usage) if usage else None
                       for key in ("input_tokens", "output_tokens", "side_input_tokens", "side_output_tokens", "tool_batches")},
             "timed_tasks": len(elapsed), "elapsed_seconds": round(sum(elapsed), 3) if elapsed else None,
         }
-        summary["review"][group]["rule_usage"] = _rule_summary(reviews)
-        decisions = {
-            status: sum(row.get("verification", []).count(status) for row in reviews)
-            for status in ("confirmed", "rejected", "insufficient_evidence", "duplicate", "anchored")
-        }
-        judged = sum(count for status, count in decisions.items() if status != "anchored")
-        summary["review"][group].update(
-            independent_verification=decisions,
-            evidence_confirmation_rate=_ratio(decisions["confirmed"], judged),
-            duplicate_rate=_ratio(decisions["duplicate"], judged),
-        )
+        if experiments:
+            summary["review"][group].update(review_metrics(reviews))
     fixes = [row for row in rows if row["mode"] == "fix"]
     if fixes:
-        prepared = [row for row in fixes if row.get("preparation_status")]
         summary["fix"] = {
             "resolved": sum(row["status"] == "resolved" for row in fixes), "tasks": len(fixes),
             "provider_errors": sum(row["status"] == "provider_error" for row in fixes),
-            "fail_to_pass": {"passed": sum(row["f2p_passed"] for row in fixes), "total": sum(row["f2p_total"] for row in fixes)},
-            "pass_to_pass": {"passed": sum(row["p2p_passed"] for row in fixes), "total": sum(row["p2p_total"] for row in fixes)},
-            "automatic_preparation": {
-                "attempted": len(prepared), "ready": sum(row["preparation_status"] == "ready" for row in prepared),
-                "existing": sum(row.get("test_source") == "existing" for row in prepared),
-                "generated": sum(row.get("test_source") == "generated" for row in prepared),
-                "needs_confirmation": sum(row["preparation_status"] == "needs_confirmation" for row in prepared),
-            },
+            "status_counts": dict(Counter(row["status"] for row in fixes)),
+            "resolution_rate": _ratio(sum(row["status"] == "resolved" for row in fixes), len(fixes)),
             "elapsed_seconds": round(sum(row.get("elapsed_seconds") or 0 for row in fixes), 3),
             "tokens": sum(sum((row.get(phase) or {}).get(field, 0)
                               for field in ("input_tokens", "output_tokens", "side_input_tokens", "side_output_tokens"))
                           for row in fixes for phase in ("usage", "preparation_usage")),
         }
+        visible = "visible" if formal else ""
+        for name, prefix in (("fail_to_pass", "f2p"), ("pass_to_pass", "p2p"), ("hidden", "hidden")):
+            key = f"{visible}_{prefix}" if visible and name != "hidden" else prefix
+            summary["fix"][name] = {field: sum(row.get(f"{key}_{field}") or 0 for row in fixes)
+                                    for field in ("passed", "total")}
+        if formal:
+            summary["fix"]["unmeasured_tasks"] = sum(row.get("hidden_total") is None or row.get("visible_f2p_total") is None
+                                                     for row in fixes)
+        if any(row.get("preparation_status") for row in fixes):
+            from .evaluation_experiments import automatic_metrics
+
+            summary["fix"]["automatic_preparation"] = automatic_metrics(fixes)
     return summary
 
 
@@ -406,21 +172,21 @@ async def evaluate(
     if repeat < 1 or any(limit is not None and limit < 1 for limit in (total_tokens, total_requests)):
         raise ValueError("Evaluation repeats and budget limits must be positive.")
     manifest = _load_manifest(manifest_path, case_ids)
-    if manifest.fixes and runner is None:
-        raise ValueError("Fix evaluation requires --image or --local-tests.")
+    probe_runner = benchmark_probe_runner(manifest, runner, probe_runner)
+    if manifest.benchmark and auto_tests:
+        raise ValueError("The formal benchmark uses frozen tests. Use fix --auto-tests for an individual repair.")
     if manifest.fixes and auto_tests and not runner.image:
         raise ValueError("Automatic Fix evaluation requires a Docker image.")
+    groups_selected = review_groups or ("baseline",)
     fixed_skills = []
     if manifest.reviews:
-        if review_groups is None:
-            review_groups = REVIEW_GROUPS if manifest.kind == "formal" or evolved_skill is not None else REVIEW_GROUPS[:2]
-        if not review_groups or set(review_groups).difference(REVIEW_GROUPS):
+        if set(groups_selected).difference(REVIEW_GROUPS):
             raise ValueError("Select Review groups from no_skill, baseline, and evolved.")
-        if "evolved" in review_groups and evolved_skill is None:
+        if "evolved" in groups_selected and evolved_skill is None:
             raise ValueError("The evolved Review group requires --evolved-skill.")
         skill_inputs = {"no_skill": None, "baseline": baseline_skill, "evolved": evolved_skill}
         for group in REVIEW_GROUPS:
-            if group not in review_groups:
+            if group not in groups_selected:
                 continue
             skill = skill_inputs[group]
             text = skill.read_text(encoding="utf-8") if skill is not None else None
@@ -430,32 +196,41 @@ async def evaluate(
     manifest_root = manifest_path.resolve().parent
     prepared_reviews = []
     for case in manifest.reviews:
-        repo = Repository(manifest_root / case.repo)
-        prepared_reviews.append((case, repo, repo.commit(case.base), repo.commit(case.head)))
+        path = (manifest_root / case.repo).resolve()
+        if manifest.benchmark:
+            prepared_reviews.append((case, path, case.base, case.head))
+        else:
+            repo = Repository(path)
+            prepared_reviews.append((case, repo.path, repo.commit(case.base), repo.commit(case.head)))
     prepared_fixes = []
     for case in manifest.fixes:
-        repo = Repository(manifest_root / case.repo)
+        path = (manifest_root / case.repo).resolve()
         training, grading, visible_patch, test_patch = _fix_inputs(case, manifest_root)
-        prepared_fixes.append((case, repo, repo.commit(case.commit), training, grading, visible_patch, test_patch))
+        if manifest.benchmark:
+            commit, base = case.commit, case.base
+        else:
+            repo = Repository(path)
+            path, commit, base = repo.path, repo.commit(case.commit), repo.commit(case.base) if case.base else None
+        prepared_fixes.append((case, path, commit, base, training, grading, visible_patch, test_patch))
 
     frozen_files = {f"{group}-skill.md": text.encode("utf-8") for group, text in fixed_skills if text is not None}
     fixed_fixes = []
-    for index, (case, repo, commit, _, _, visible, grading) in enumerate(prepared_fixes, start=1):
+    for index, (case, path, commit, base, _, _, visible, grading) in enumerate(prepared_fixes, start=1):
         visible_name = f"fix-{index:02}-visible.patch" if visible else None
         grading_name = f"fix-{index:02}-grading.patch" if grading and grading != visible else None
         if visible_name:
             frozen_files[visible_name] = visible
         if grading_name:
             frozen_files[grading_name] = grading
-        fixed_fixes.append({**case.model_dump(mode="json"), "repo": str(repo.path), "commit": commit,
-                            "base": repo.commit(case.base) if case.base else None,
+        fixed_fixes.append({**case.model_dump(mode="json"), "repo": str(path), "commit": commit, "base": base,
                             "visible_test_patch": visible_name, "test_patch": grading_name})
     frozen_manifest = {
         "name": manifest.name, "kind": manifest.kind,
         "split": manifest.split,
+        "docker_image": manifest.docker_image,
         "reviews": [
-            {**case.model_dump(mode="json"), "repo": str(repo.path), "base": base, "head": head}
-            for case, repo, base, head in prepared_reviews
+            {**case.model_dump(mode="json"), "repo": str(path), "base": base, "head": head}
+            for case, path, base, head in prepared_reviews
         ],
         "fixes": fixed_fixes,
     }
@@ -483,8 +258,9 @@ async def evaluate(
         previous = _read_checkpoint(checkpoint)
         if any(previous.get(key) != value for key, value in settings.items()):
             raise ValueError("Checkpoint settings, source, or frozen inputs differ. Start a fresh evaluation.")
-        rows.extend(row for row in previous["cases"]
-                    if row["status"] != "provider_error" and not provider_error(row.get("reason")))
+        retry_statuses = {"provider_error", "test_environment_error", "model_timeout"}
+        rows.extend(row for row in previous["cases"] if row["status"] not in retry_statuses
+                    and row.get("reason") != "model_timeout" and not provider_error(row.get("reason")))
         if pool:
             pool.tokens = previous["aggregate_usage"]["tokens"]
             pool.requests = previous["aggregate_usage"]["requests"]
@@ -496,11 +272,29 @@ async def evaluate(
     for name, content in frozen_files.items():
         atomic_write_bytes(run.path / name, content)
     groups = [(group, run.path / f"{group}-skill.md" if text is not None else None) for group, text in fixed_skills]
+    review_jobs = list(product(range(1, repeat + 1), prepared_reviews, groups))
+    fix_jobs = list(product(range(1, repeat + 1), prepared_fixes))
+    validated: dict[str, dict] = {}
+    experiments = verify_findings or len(groups) > 1 or any(group != "baseline" for group, _ in groups) or repeat > 1
+
     def save() -> dict:
-        report = {**run.details, "summary": summarize(rows), "cases": rows}
+        finished = {(row["id"], row.get("group"), row["attempt"]) for row in rows}
+        pending = [
+            {"id": case.id, "mode": "review", "group": group, "attempt": attempt_no, "clean": not case.expected,
+             "tp": 0, "fp": 0, "fn": len(case.expected), **_pending_status(validated.get(case.id))}
+            for attempt_no, (case, *_), (group, _) in review_jobs if (case.id, group, attempt_no) not in finished
+        ] + [
+            {"id": case.id, "mode": "fix", "attempt": attempt_no, **_pending_status(validated.get(case.id)),
+             **_fix_counts(validated.get(case.id))}
+            for attempt_no, (case, *_) in fix_jobs if (case.id, None, attempt_no) not in finished
+        ]
+        report = {**run.details, "summary": summarize(rows + pending if manifest.benchmark else rows,
+                                                       formal=manifest.benchmark, experiments=experiments),
+                  "cases": rows, "pending_cases": pending}
         if pool:
             report["aggregate_usage"] = {"tokens": pool.tokens, "requests": pool.requests}
         run.write("evaluation.json", report)
+        write_summary(run.path, report)
         return report
 
     def budget_stop() -> bool:
@@ -511,6 +305,8 @@ async def evaluate(
 
     def record(row: dict) -> bool:
         rows.append(row)
+        run.event({"event": "evaluation_case", "case": row["id"], "status": row["status"],
+                   "reason": row.get("reason"), "attempt": row["attempt"], "artifact": row.get("artifact")})
         save()
         if progress:
             progress(row)
@@ -521,13 +317,22 @@ async def evaluate(
 
     try:
         save()
-        for attempt_no, (case, repo, base, head), (group, skill) in product(range(1, repeat + 1), prepared_reviews, groups):
+        if manifest.benchmark:
+            # Validate the exact frozen commits and test patches before the first model request.
+            frozen = _load_manifest(run.path / "manifest.json")
+            validation = await validate_cases(frozen, run.path, run, runner, probe_runner, progress)
+            validated.update((row["id"], row) for row in validation["cases"])
+            run.event({"event": "benchmark_validated", "valid": validation["valid"], "total": validation["total"]})
+            if validation["status"] != "complete":
+                run.finish("failed", reason="invalid_benchmark", runs=len(rows))
+                return run.path, save()
+        for attempt_no, (case, path, base, head), (group, skill) in review_jobs:
             if (case.id, group, attempt_no) in reused:
                 continue
             if budget_stop():
                 return run.path, save()
             try:
-                artifact, report = await review(repo, base, head, focus=case.focus, skill=skill, model=model,
+                artifact, report = await review(Repository(path), base, head, focus=case.focus, skill=skill, model=model,
                                                 output=run.path, evaluation_split=manifest.split, probe_runner=probe_runner,
                                                 verify_findings=verify_findings)
             except RepositoryError as exc:
@@ -540,32 +345,29 @@ async def evaluate(
                 "tokens": report["tokens"], "artifact": artifact.name if artifact else None,
                 "attempt": attempt_no, "files_reviewed": len(report.get("files_reviewed", [])),
                 "changed_files": len(report.get("changes", [])),
-                "verification": [item["status"] for item in report.get("finding_verification", [])],
-                "finding_verdicts": {item["finding"]: item["status"] for item in report.get("finding_verification", [])},
-                "rules_loaded": [item["id"] for item in report.get("skill_rules", [])],
-                "rule_loads": {item["id"]: {key: item[key] for key in ("loaded_at", "estimated_prompt_tokens")}
-                               for item in report.get("skill_rules", [])},
-                "finding_rules": {item["id"]: item.get("rule_ids", []) for item in report["findings"]},
-                "unconfirmed_finding_rules": {item["id"]: item.get("rule_ids", [])
-                                              for item in report.get("unconfirmed_findings", [])},
                 "usage": report.get("usage"), "elapsed_seconds": report.get("elapsed_seconds"),
                 **grade_review(report, case.expected),
+                **(review_diagnostics(report) if experiments else {}),
             })
             if stop:
                 return run.path, save()
-        for attempt_no, (case, repo, commit, training, grading, visible_patch, test_patch) in product(range(1, repeat + 1), prepared_fixes):
+        for attempt_no, (case, path, commit, base, training, grading, visible_patch, test_patch) in fix_jobs:
             if (case.id, None, attempt_no) in reused:
                 continue
             if budget_stop():
                 return run.path, save()
+            started_at = monotonic()
             assert runner is not None
+            repo = Repository(path)
             preparation = None
             prepared = None
             if auto_tests:
+                from .test_preparation import prepare_tests
+
                 if (grading, test_patch) == (training, visible_patch):
                     raise ValueError(f"Automatic evaluation of {case.id} requires separate hidden acceptance tests.")
                 preparation, prepared, training, visible_patch = await prepare_tests(
-                    repo, case.base, commit, issue=case.issue, runner=runner, model=model, output=run.path,
+                    repo, base, commit, issue=case.issue, runner=runner, model=model, output=run.path,
                     expected_behavior=case.issue if case.confirmed_contract else None,
                 )
             if training is None:
@@ -578,19 +380,29 @@ async def evaluate(
                 "id": case.id, "source": case.source, "mode": "fix", "commit": commit,
                 "artifact": artifact.name, "status": "provider_error" if report["status"] == "provider_error" else "unresolved",
                 "reason": report["reason"], "tokens": report["tokens"], "attempt": attempt_no,
-                "f2p_total": len(grading.fail_to_pass), "p2p_total": len(grading.pass_to_pass), "f2p_passed": 0, "p2p_passed": 0,
+                "patch_sha256": report["patch_sha256"],
+                **(_fix_counts(validated[case.id]) if manifest.benchmark else
+                   {"f2p_total": len(grading.fail_to_pass), "p2p_total": len(grading.pass_to_pass),
+                    "f2p_passed": 0, "p2p_passed": 0}),
                 "test_preparation": preparation.name if preparation else None,
                 "preparation_status": prepared["status"] if prepared else None,
                 "test_source": (prepared.get("observations", {}).get(training.fail_to_pass[0], {}).get("source")
                                 if prepared and training else None),
                 "preparation_usage": prepared.get("usage") if prepared else None,
-                "usage": report.get("usage"), "elapsed_seconds": report.get("elapsed_seconds", 0)
-                + (prepared["elapsed_seconds"] if prepared and training else 0),
+                "usage": report.get("usage"),
             }
-            if report["patch_sha256"]:
+            _classify_fix_failure(row, report)
+            if report["patch_sha256"] and manifest.benchmark:
+                await _grade_benchmark_patch(run, row, repo, commit, runner, artifact / "patch.diff",
+                                             (("visible", training, visible_patch), ("grading", grading, test_patch)),
+                                             validated[case.id]["checks"])
+                if row["status"] == "resolved" and report["status"] != "complete":
+                    row.update(status="unresolved", reason="visible_verification_incomplete")
+            elif report["patch_sha256"]:
                 await _grade_fix(run, row, repo, commit, grading, runner, artifact, test_patch)
                 if row["status"] == "resolved" and report["status"] != "complete":
                     row.update(status="unresolved", reason="visible_verification_incomplete")
+            row["elapsed_seconds"] = round(monotonic() - started_at, 3)
             if record(row):
                 return run.path, save()
     except asyncio.CancelledError:
@@ -601,8 +413,40 @@ async def evaluate(
         run.finish("failed")
         save()
         raise
-    run.finish("complete", runs=len(rows))
+    incomplete = manifest.benchmark and any(
+        row["status"] not in {"complete", "resolved", "unresolved"} or row.get("reason") == "model_timeout"
+        for row in rows
+    )
+    run.finish("partial" if incomplete else "complete", runs=len(rows))
     return run.path, save()
+
+
+def _pending_status(validation: dict | None) -> dict:
+    if validation and validation["status"] == "invalid":
+        return {"status": validation.get("failure_kind", "invalid_dataset"), "reason": validation["reason"]}
+    return {"status": "not_run"}
+
+
+def _fix_counts(validation: dict | None) -> dict:
+    counts = {}
+    for stage, prefix in (("visible", "visible_"), ("grading", "")):
+        observed = (validation or {}).get("checks", {}).get(stage, {}).get("instances")
+        for group, name in (("FAIL_TO_PASS", "f2p"), ("PASS_TO_PASS", "p2p")):
+            counts[f"{prefix}{name}_total"] = (sum(item["group"] == group for item in observed.values())
+                                              if observed is not None else None)
+            counts[f"{prefix}{name}_passed"] = 0
+    counts["hidden_total"] = None if counts["f2p_total"] is None else counts["f2p_total"] + counts["p2p_total"]
+    counts["hidden_passed"] = 0
+    return counts
+
+
+def _classify_fix_failure(row: dict, report: dict) -> None:
+    for phase in ("baseline", "verification"):
+        if any(item["outcome"] in {"error", "skipped", "timeout"} for item in report.get(phase, [])):
+            row.update(status="test_environment_error", reason=f"{phase}_tests_not_executable")
+            return
+    if row["reason"] == "model_timeout":
+        row["status"] = "model_timeout"
 
 
 def _read_checkpoint(directory: Path) -> dict:
@@ -610,37 +454,6 @@ def _read_checkpoint(directory: Path) -> dict:
     if not isinstance(report, dict) or report.get("mode") != "eval" or not isinstance(report.get("cases"), list):
         raise ValueError("Select an evaluation run directory containing evaluation.json.")
     return report
-
-
-def compare_evaluations(baseline: Path, candidate: Path, output: Path) -> Path:
-    left, right = (_read_checkpoint(path) for path in (baseline, candidate))
-    settings = ("inputs_sha256", "model", "protocol", "endpoint_sha256", "thinking", "fold_memory_mode", "token_rates",
-                "max_tokens", "max_cost", "max_tool_batches", "max_tool_calls", "timeout_seconds", "review_environment",
-                "environment", "repeat", "review_groups", "total_tokens_limit", "total_requests_limit")
-    differences = [key for key in settings if left.get(key) != right.get(key)]
-    if differences:
-        raise ValueError("Evaluation settings differ for " + ", ".join(differences) + ".")
-    runs = [{(row["id"], row.get("group"), row.get("attempt", 1)): row for row in report["cases"]}
-            for report in (left, right)]
-    rows = []
-    for key in dict.fromkeys([*runs[0], *runs[1]]):
-        before = runs[0].get(key, {})
-        after = runs[1].get(key, {})
-        old_hits, new_hits = ({item["expected_index"] for item in row.get("matches", [])}
-                              if row.get("status") == "complete" else set() for row in (before, after))
-        rows.append({"id": key[0], "group": key[1], "attempt": key[2],
-                     "baseline_status": before.get("status", "not_run"), "candidate_status": after.get("status", "not_run"),
-                     "gained": sorted(new_hits - old_hits), "lost": sorted(old_hits - new_hits),
-                     "baseline_fp": before.get("fp"), "candidate_fp": after.get("fp")})
-    run = Run(output, "eval_comparison", baseline=left["run_id"], candidate=right["run_id"],
-              baseline_auto_tests=left.get("auto_tests", False), candidate_auto_tests=right.get("auto_tests", False),
-              baseline_runtime_sha256=left.get("runtime_sha256"), candidate_runtime_sha256=right.get("runtime_sha256"),
-              same_review_verifier=left.get("independent_verifier") == right.get("independent_verifier"),
-              baseline_verifier=left.get("independent_verifier"), candidate_verifier=right.get("independent_verifier"))
-    run.finish("complete")
-    run.write("comparison.json", {**run.details, "cases": rows, "baseline_summary": left["summary"],
-                                  "candidate_summary": right["summary"]})
-    return run.path
 
 
 def review_artifact(directory: Path, name: object) -> Path:
@@ -661,7 +474,7 @@ def evaluated_review(directory: Path, case_id: str, group: str, attempt: int = 1
     if hashlib.sha256(manifest_path.read_bytes()).hexdigest() != evaluation.get("inputs_sha256", {}).get("manifest.json"):
         raise ValueError("The frozen manifest differs from the evaluation record.")
     manifest = _load_manifest(manifest_path)
-    if manifest.split in {"validation", "holdout"}:
+    if manifest.split in NON_TRAINING_SPLITS:
         raise ValueError("Independent validation cases are reserved for checking candidates.")
     case = next((item for item in manifest.reviews if item.id == case_id), None)
     rows = [row for row in evaluation["cases"] if row.get("mode") == "review"
@@ -738,11 +551,56 @@ async def _grade_fix(run: Run, row: dict, repo: Repository, commit: str, grading
     except RepositoryError as exc:
         row.update(status="grading_error", reason=str(exc))
         return
+    expected = test_instances(baseline)
+    observed = test_instances(final)
     row.update(
-        f2p_passed=sum(item["group"] == "FAIL_TO_PASS" and item["outcome"] == "passed" for item in final),
-        p2p_passed=sum(item["group"] == "PASS_TO_PASS" and item["outcome"] == "passed" for item in final),
+        f2p_total=sum(item["group"] == "FAIL_TO_PASS" for item in expected.values()),
+        p2p_total=sum(item["group"] == "PASS_TO_PASS" for item in expected.values()),
+        f2p_passed=sum(observed.get(key, {}).get("outcome") == "passed" for key, item in expected.items()
+                       if item["group"] == "FAIL_TO_PASS"),
+        p2p_passed=sum(observed.get(key, {}).get("outcome") == "passed" for key, item in expected.items()
+                       if item["group"] == "PASS_TO_PASS"),
         grading_verification=final,
-        reason=None if all(item["outcome"] == "passed" for item in final) else "grading_tests_failed",
+        reason=None if expected.keys() == observed.keys() and all(item["outcome"] == "passed" for item in final)
+        else "grading_tests_failed",
     )
     if row["reason"] is None:
         row["status"] = "resolved"
+
+
+async def _grade_benchmark_patch(
+    run: Run, row: dict, repo: Repository, commit: str, runner: PytestRunner, patch_path: Path,
+    suites: tuple[tuple[str, TestPlan, bytes], ...], checks: dict,
+) -> None:
+    protected = set().union(*(plan.protected() for _, plan, _ in suites))
+    accepted = True
+    row["independent_tests"] = {}
+    try:
+        patch = patch_path.read_bytes()
+        if not patch or hashlib.sha256(patch).hexdigest() != row["patch_sha256"]:
+            raise ValueError("The candidate patch is empty or differs from the Fix artifact.")
+        for stage, plan, test_patch in suites:
+            tests = await check_tests(repo, commit, plan, runner, run, f"grade-{patch_path.parent.name}-{stage}",
+                                      patch=patch, test_patch=test_patch, protected=protected)
+            row["independent_tests"][stage] = tests
+            expected = checks[stage]["instances"]
+            observed = test_instances(tests)
+            passed = {key for key, item in expected.items()
+                      if observed.get(key) == {"group": item["group"], "outcome": "passed"}}
+            if stage == "visible":
+                row["visible_f2p_passed"] = sum(expected[key]["group"] == "FAIL_TO_PASS" for key in passed)
+                row["visible_p2p_passed"] = sum(expected[key]["group"] == "PASS_TO_PASS" for key in passed)
+            else:
+                row["f2p_passed"] = sum(expected[key]["group"] == "FAIL_TO_PASS" for key in passed)
+                row["p2p_passed"] = sum(expected[key]["group"] == "PASS_TO_PASS" for key in passed)
+                row["hidden_passed"] = len(passed)
+            if any(item["outcome"] in {"error", "skipped", "timeout"} for item in tests):
+                row.update(status="test_environment_error", reason=f"{stage}_tests_not_executable")
+            accepted &= passed == expected.keys() == observed.keys()
+    except (RepositoryError, ValueError, OSError) as exc:
+        row.update(status="grading_error", reason=str(exc))
+        return
+    if accepted:
+        row.update(status="resolved", reason=None)
+    elif row["status"] != "test_environment_error":
+        row.update(status="unresolved", reason="independent_tests_failed")

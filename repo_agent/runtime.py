@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
+from math import ceil
 import os
 from pathlib import Path
 import re
@@ -21,6 +22,13 @@ from agents.permissions import WorkspacePermissions
 from agents.skill_evolution import redact_skill_text
 from agents.storage import atomic_write_text
 from agents.tool_registry import ToolRegistry
+
+
+_REVIEW_SUBMISSION_INPUT = (
+    "Pass both top-level arguments to submit_review: summary (one non-empty sentence) and "
+    "findings (an array). If no defect is supported, still supply the summary and use [] for findings. "
+    "An empty object is invalid."
+)
 
 
 def write_json(path: Path, value: Any) -> None:
@@ -40,6 +48,8 @@ def _redact_snapshot(value: Any, key: str) -> Any:
         if key:
             value = value.replace(key, "[redacted]")
         value = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{8,}=*", "Bearer [redacted]", value)
+        value = re.sub(r'(?i)("(?:api[_-]?key|authorization|access_token|password|secret)"\s*:\s*)"[^"]*',
+                       r'\1"[redacted]"', value)
         return redact_skill_text(value).encode("utf-8", errors="replace").decode("utf-8")
     return value
 
@@ -191,12 +201,26 @@ class Model:
     ) -> dict:
         is_complete = review_submitted or fix_verified
         reserved_turns = min(self.max_turns - 1, 2 if review_submitted else 3) if is_complete else 0
+        last_review_request: dict = {}
+        payload_size = 0
+        checkpoint_sent = False
+        requested_tools: list[str] = []
+        diff_pages = 0
 
         def observe_fold(fold: dict) -> None:
             run.write(f"folded-{fold['agent_session_id']}.json", fold["memory"])
 
         def observe(event: dict) -> None:
+            nonlocal diff_pages
+            if event.get("event") == "tool_result" and "error_detail" in event:
+                event = {**event, "error_detail": _redact_snapshot(event["error_detail"], self.key)}
             run.event(event)
+            if review_submitted is not None and event.get("event") == "model_response" and event.get("kind") == "agent_loop":
+                last_review_request.update(event)
+            if review_submitted is not None and event.get("event") == "tool_result":
+                requested_tools.append(event["tool"])
+            if event.get("event") == "tool_evidence" and event.get("kind") == "diff_page":
+                diff_pages += 1
             if review_observer:
                 review_observer(event)
 
@@ -206,10 +230,68 @@ class Model:
             system=instructions, registry=registry, observer=observe,
         )
 
-        async def run_batch(message: str, *, required_tool: str | None = None) -> dict:
+        def review_headroom() -> tuple[list[str], dict]:
+            nonlocal payload_size
+            size = len(json.dumps([agent.system, agent.context.messages, agent.registry.schemas()],
+                                  ensure_ascii=False).encode("utf-8"))
+            last_input = last_review_request.get("total_input_tokens", 0)
+            next_input = ceil(last_input * max(1, size / payload_size) * 1.12) if last_input and payload_size else ceil(size / 3)
+            estimated_request = next_input + max(1_200, last_review_request.get("tokens", {}).get("output", 0) + 600)
+            remaining = agent.budget.remaining_tokens
+            seconds = deadline - monotonic()
+            reasons = []
+            if remaining is not None and remaining < 2 * estimated_request:
+                reasons.append("tokens")
+            if seconds < max(8, last_review_request.get("elapsed_seconds", 0) * 2 + 3):
+                reasons.append("time")
+            if self.max_turns - agent.current_turns <= reserved_turns:
+                reasons.append("tool_batches")
+            if self.max_tools is not None and self.max_tools - agent.budget.tool_calls <= 1:
+                reasons.append("tool_calls")
+            shared = agent.budget.shared
+            if shared is not None and shared.max_requests is not None and shared.max_requests - shared.requests <= 1:
+                reasons.append("model_requests")
+            return reasons, {"remaining_tokens": remaining, "estimated_request_tokens": estimated_request,
+                             "remaining_seconds": round(seconds, 3), "payload_bytes": size}
+
+        def reserve_submission() -> str | None:
+            nonlocal payload_size, checkpoint_sent
+            pending = review_evidence() if review_evidence else None
+            covered = pending is not None and not pending["unread_count"] and not pending["rejected_findings"]
+            if covered and not checkpoint_sent and agent.current_turns >= 3:
+                # This prompt accompanies the next request. It does not force a verdict or consume a turn.
+                checkpoint_sent = True
+                probe_hint = ""
+                if agent.registry.get("compare_behavior") and "compare_behavior" not in requested_tools:
+                    probe_hint = ("If source alone leaves this uncertain, use compare_behavior on the strongest "
+                                  "counterexample and a normal control in one batch. ")
+                agent.context.add_prompt(
+                    "All changed files have been supplied. Stop broad discovery. Before a clean verdict, check "
+                    "one counterexample outside the intended use: changed operation, downstream consumer, "
+                    "observable outcome on both versions. Before reporting a defect, rule out unreachable paths. "
+                    + probe_hint + "Submit now if resolved. Omit unsupported claims, including all findings if appropriate."
+                )
+                run.event({"event": "review_coverage_checkpoint", "tool_batches": agent.current_turns})
+            reasons, headroom = review_headroom()
+            remaining = headroom["remaining_tokens"]
+            if (not reasons and covered and last_review_request and reserved_turns >= 2
+                    and remaining is not None and remaining < 3 * headroom["estimated_request_tokens"]):
+                # Reading every diff is not evidence that the changed behavior was checked.
+                # Spend the spare batch on investigation if all we did was page through changes.
+                pages_only = diff_pages > 0 and diff_pages == len(requested_tools)
+                reasons.append("evidence_recheck" if pages_only else "submission_retry")
+            payload_size = headroom["payload_bytes"]
+            if reasons:
+                run.event({"event": "review_submission_reserved", "reasons": reasons, **headroom})
+                return "evidence_reserved" if "evidence_recheck" in reasons else "submission_reserved"
+            return None
+
+        async def run_batch(message: str, *, required_tool: str | None = None, analysis: bool = False) -> dict:
             try:
                 return await agent.run_once(message, stop_at_tool_limit=is_complete is not None,
-                                            required_tool=required_tool)
+                                            required_tool=required_tool, completion_check=fix_verified,
+                                            before_request=reserve_submission if analysis and review_submitted else None,
+                                            settle_tool="submit_review" if review_submitted is not None else None)
             except InvalidToolStream:
                 if review_submitted is None:
                     raise
@@ -221,14 +303,14 @@ class Model:
                     and not review_evidence()["unread_count"]):
                 agent.registry = agent.registry.subset(("submit_review",))
                 run.event({"event": "review_finalization", "complete_diff_in_prompt": True})
-                return await run_batch(prompt + "\nSubmit the review from the supplied diff in this batch.",
+                return await run_batch(prompt + "\nSubmit the review from the supplied diff in this batch. "
+                                       + _REVIEW_SUBMISSION_INPUT,
                                        required_tool="submit_review")
             if is_complete is None or reserved_turns == 0:
                 return await run_batch(prompt)
-            deadline = monotonic() + self.timeout
             analysis_timeout = self.timeout - min(40, self.timeout * 0.25)
             try:
-                result = await asyncio.wait_for(run_batch(prompt), analysis_timeout)
+                result = await asyncio.wait_for(run_batch(prompt, analysis=True), analysis_timeout)
             except asyncio.TimeoutError:
                 run.event({"event": "analysis_timeout"})
                 result = {"text": "", "stop_reason": "analysis_timeout"}
@@ -240,14 +322,16 @@ class Model:
                 run.event({"event": "review_analysis_resumed", "pending": pending})
                 try:
                     continuation = await asyncio.wait_for(run_batch(
-                        "Continue from the existing evidence and address the remaining gaps:\n" + json.dumps(pending)
+                        "Continue from the existing evidence and address the remaining gaps:\n" + json.dumps(pending),
+                        analysis=True,
                     ), max(0, deadline - monotonic() - min(20, self.timeout * 0.25)))
                 except asyncio.TimeoutError:
                     run.event({"event": "analysis_timeout"})
                 else:
                     result["text"] += "\n" + continuation["text"]
                     result["stop_reason"] = continuation["stop_reason"]
-            if is_complete() or result["stop_reason"] == "interrupted" or agent.current_turns >= self.max_turns:
+            if (result["stop_reason"] in {"task_complete", "interrupted"}
+                    or is_complete() or agent.current_turns >= self.max_turns):
                 return result
             if review_submitted is not None:
                 run.event({"event": "review_finalization"})
@@ -256,34 +340,58 @@ class Model:
                                                         "submit_review"))
                 submit_only = agent.registry.subset(("submit_review",))
                 attempts = final_limit - agent.current_turns
+                submission_only = result["stop_reason"] == "submission_reserved"
                 for attempt in range(attempts):
                     pending = review_evidence() if review_evidence is not None else None
+                    limits, headroom = review_headroom()
+                    if attempt and submission_only:
+                        remaining = headroom["remaining_tokens"]
+                        if ((remaining is not None and remaining < headroom["estimated_request_tokens"])
+                                or "time" in limits or agent.budget.shared and agent.budget.shared.exceeded()):
+                            run.event({"event": "review_retry_skipped", **headroom})
+                            break
                     if attempt:
                         run.event({"event": "review_submission_retry", "previous_stop": result["stop_reason"]})
                     agent.budget.max_turns = agent.current_turns + 1
-                    last = attempt == attempts - 1
-                    if last:
+                    last = attempt == attempts - 1 or any(limit != "tool_batches" for limit in limits)
+                    if last or submission_only:
                         agent.registry = submit_only
                         closing = (
-                            "Finish the review in this last batch. Call submit_review now. Correct prior errors using "
+                            "Investigation is closed. The only available tool is submit_review. Call it now. "
+                            "Do not request more files or searches. Correct prior errors using "
                             "the returned source and omit optional citations you cannot support. For each supported defect, "
                             "give the changed line and set behavior to {trigger, old_behavior, new_behavior} or cite a "
-                            "supporting behavior_check. Submit an empty findings array if no claim is supported."
+                            "supporting behavior_check. " + _REVIEW_SUBMISSION_INPUT
                         )
                     else:
                         agent.registry = evidence_tools
                         run.event({"event": "review_evidence_recheck", "pending": pending})
-                        closing = (
-                            "Call submit_review now if the evidence supports your findings. If a specific question remains, "
-                            "use this batch for targeted reads, including any exact source requested by the submission validator. "
-                            "The last batch is reserved for the report."
-                        )
+                        if result["stop_reason"] == "evidence_reserved":
+                            closing = (
+                                "Only the diffs have been read. Use this investigation batch to check a real caller "
+                                "or run a focused behavior comparison if available. Follow a changed value to its "
+                                "consumer. When an API accepts arbitrary objects, check whether a non-scalar value "
+                                "keeps its identity and whether evaluation has side effects. Submit in the next batch."
+                            )
+                        else:
+                            closing = (
+                                "Call submit_review now if the evidence supports your findings. If a specific question remains, "
+                                "use this batch for targeted reads, including any exact source requested by the submission validator. "
+                                "The last batch is reserved for the report."
+                            )
                     if pending:
                         closing += "\nHost coverage and validation state:\n" + json.dumps(pending, ensure_ascii=False)
-                    if last:
+                    if last or submission_only:
+                        requested_tools.clear()
                         final = await run_batch(closing, required_tool="submit_review")
+                        if (final["stop_reason"] != "interrupted" and requested_tools
+                                and "submit_review" not in requested_tools):
+                            run.event({"event": "review_required_tool_missing", "requested": requested_tools.copy()})
+                            final["stop_reason"] = "missing_required_tool"
                     else:
-                        recheck_timeout = min(12, max(0, deadline - monotonic()) / 2)
+                        recheck_timeout = max(0, deadline - monotonic()) / 2
+                        if result["stop_reason"] != "evidence_reserved":
+                            recheck_timeout = min(12, recheck_timeout)
                         try:
                             final = await asyncio.wait_for(run_batch(closing), recheck_timeout)
                         except asyncio.TimeoutError:
@@ -291,7 +399,7 @@ class Model:
                             continue
                     result["text"] += "\n" + final["text"]
                     result["stop_reason"] = final["stop_reason"]
-                    if (review_submitted() or final["stop_reason"] in {"terminal", "interrupted"}
+                    if (last or review_submitted() or final["stop_reason"] in {"terminal", "interrupted"}
                             or agent.budget.exceeded(include_turns=False)):
                         break
                 return result
@@ -322,13 +430,14 @@ class Model:
         finally:
             await agent.aclose()
         result["tokens"] = {"input": agent.budget.input_tokens, "output": agent.budget.output_tokens}
-        result["usage"] = {"tool_batches": agent.current_turns,
+        result["usage"] = {"tool_batches": agent.current_turns, "tool_calls": agent.budget.tool_calls,
                            "input_tokens": agent.budget.input_tokens + agent.budget.additional_input,
                            "output_tokens": agent.budget.output_tokens,
                            "side_input_tokens": agent.budget.side_input + agent.budget.side_additional_input,
                            "side_output_tokens": agent.budget.side_output}
         atomic_write_text(run.path / "assistant.txt", result["text"])
         run.event({"event": "model_finished", "tokens": result["tokens"], "tool_batches": agent.current_turns,
+                   "tool_calls": agent.budget.tool_calls,
                    "side_tokens": {"input": agent.budget.side_input, "output": agent.budget.side_output},
                    "total_input_tokens": agent.budget.input_tokens + agent.budget.additional_input,
                    "total_side_input_tokens": agent.budget.side_input + agent.budget.side_additional_input,

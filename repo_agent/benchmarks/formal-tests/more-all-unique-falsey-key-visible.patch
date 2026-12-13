@@ -1,0 +1,20 @@
+diff --git a/test_bear_more_all_unique_falsey_key_visible.py b/test_bear_more_all_unique_falsey_key_visible.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_more_all_unique_falsey_key_visible.py
+@@ -0,0 +1,15 @@
++from more_itertools import all_unique
++
++class CaseFold:
++    def __bool__(self):
++        return False
++
++    def __call__(self, value):
++        return value.casefold()
++
++def test_defect():
++    assert not all_unique(["East", "east"], key=CaseFold()), "The falsey callable key must be used"
++
++def test_existing_contract():
++    assert all_unique(["East", "east"])
++    assert not all_unique(["East", "East"])

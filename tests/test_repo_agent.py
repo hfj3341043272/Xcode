@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 import importlib.util
 import hashlib
 import json
@@ -11,7 +12,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from agents.model_response import ToolCall
+from agents.agent import RequestBudget
+from agents.model_response import TokenUsage, ToolCall
 from agents.permissions import WorkspacePermissions
 from agents.tool_executor import ToolExecutor
 from agents.tool_registry import INLINE_TOOL_RESULT_BYTES, ToolRegistry, ToolResult, ToolSpec
@@ -25,7 +27,9 @@ from repo_agent.demo import build_demo
 from repo_agent.evaluation import Expected, Manifest, compare_evaluations, evaluate, grade_review, resume_evaluation, validate_manifest
 from repo_agent.feedback import FeedbackAnchor, _code_evidence, evolve_feedback, propose, publish
 from repo_agent.fix import TestPlan as FixTestPlan, fix, fix_from_review
-from repo_agent.review import DEFAULT_SKILL, Review, number_diff, review
+from repo_agent.review import (
+    DEFAULT_SKILL, Review, _comparison_feedback, _prepare_probe_metadata, _read_review_source, number_diff, review,
+)
 from repo_agent.runtime import Model, Run
 from repo_agent.sandbox import PytestRunner, TestResult as SandboxResult
 from repo_agent.workspace import Repository, git
@@ -206,7 +210,7 @@ class RepoAgentTests(unittest.IsolatedAsyncioTestCase):
             initial_head = repo.commit("HEAD")
             location, report = await evaluate(
                 manifest, model=ScriptedModel(), output=root, runner=PytestRunner(local=True, image=None, timeout=15),
-                baseline_skill=DEFAULT_SKILL, evolved_skill=None,
+                baseline_skill=DEFAULT_SKILL, evolved_skill=None, review_groups=("no_skill", "baseline"),
             )
             self.assertEqual(report["runs"], 5)
             self.assertEqual(report["status"], "complete")
@@ -364,6 +368,298 @@ class RepoAgentTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(adapter.requests[0][2], adapter.requests[1][2])
                     self.assertEqual(result["tokens"], {"input": 14, "output": 4})
+
+    async def test_review_reserves_tokens_and_accepts_an_empty_report_for_a_clean_change(self):
+        class MeteredAdapter(ScriptedAdapter):
+            async def generate(self, *args, **kwargs):
+                response = await super().generate(*args, **kwargs)
+                return replace(response, usage=TokenUsage(6_000, 100))
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = build_demo(root)
+            case = next(item for item in Manifest.model_validate_json(manifest.read_text(encoding="utf-8")).reviews
+                        if item.id == "preserved-exit")
+            repo = Repository(manifest.parent / case.repo)
+            report_call = ToolCall("report", "submit_review", {"summary": "The change preserves behavior", "findings": []})
+            for adapter, turns, tokens, event in (
+                (MeteredAdapter("anthropic", [
+                    [ToolCall("read", "read_file", {"file_path": "commands.py"})], [report_call],
+                ]), 20, 14_000, "review_submission_reserved"),
+                (ScriptedAdapter("anthropic", [[report_call]]), 1, 8, "settle_paid_tool_call"),
+            ):
+                with self.subTest(event=event), patch("repo_agent.runtime.make_adapter", return_value=adapter):
+                    directory, report = await review(repo, case.base, case.head, focus="compatibility", skill=None,
+                                                      model=Model("test", "anthropic", None, "offline", max_turns=turns,
+                                                                  max_tokens=tokens), output=root)
+                    self.assertEqual(report["status"], "complete")
+                    self.assertEqual(report["findings"], [])
+                    self.assertEqual(adapter.requests[-1][2], ["submit_review"])
+                    closing = adapter.requests[-1][1][-1]["content"]
+                    self.assertIn("summary (one non-empty sentence)", closing)
+                    self.assertIn("findings (an array)", closing)
+                    trace = (directory / "trace.jsonl").read_text(encoding="utf-8")
+                    self.assertIn(event, trace)
+                    self.assertEqual(len(adapter.requests), 2 if turns == 20 else 1)
+
+    async def test_empty_submission_arguments_do_not_count_as_a_clean_review(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = build_demo(root)
+            case = next(item for item in Manifest.model_validate_json(manifest.read_text(encoding="utf-8")).reviews
+                        if item.id == "preserved-exit")
+            adapter = ScriptedAdapter("anthropic", [[ToolCall("report", "submit_review", {})]])
+            with patch("repo_agent.runtime.make_adapter", return_value=adapter):
+                directory, report = await review(
+                    Repository(manifest.parent / case.repo), case.base, case.head,
+                    focus="compatibility", skill=None, output=root,
+                    model=Model("test", "anthropic", None, "offline", max_turns=1))
+            self.assertEqual(len(adapter.requests), 1)
+            self.assertEqual(report["status"], "failed")
+            trace = [json.loads(line) for line in (directory / "trace.jsonl").read_text(encoding="utf-8").splitlines()]
+            rejection = next(e for e in trace if e["event"] == "tool_result" and e["tool"] == "submit_review")
+            self.assertFalse(rejection["ok"])
+            self.assertIn("summary", rejection["error_detail"])
+            self.assertIn("findings", rejection["error_detail"])
+
+    async def test_review_corrects_a_wrong_closing_tool_only_when_budget_allows(self):
+        class MeteredAdapter(ScriptedAdapter):
+            async def generate(self, *args, **kwargs):
+                result = await super().generate(*args, **kwargs)
+                return replace(result, usage=TokenUsage(6_000, 100))
+
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary)
+            for limit, calls, reason in ((26_000, 3, "terminal"), (14_000, 2, "missing_required_tool")):
+                reads = []
+
+                async def read(args, context):
+                    reads.append("executed")
+                    return ToolResult("ok")
+
+                async def submit(args, context):
+                    return ToolResult("recorded", terminal=True)
+
+                registry = ToolRegistry((ToolSpec("read_file", "Read", VerifyFixTestsArgs, read),
+                                         ToolSpec("submit_review", "Submit", VerifyFixTestsArgs, submit)))
+                adapter = MeteredAdapter("anthropic", [[ToolCall("a", "read_file", {})],
+                                                        [ToolCall("b", "read_file", {})],
+                                                        [ToolCall("c", "submit_review", {})]])
+                run = Run(path, "review")
+                with patch("repo_agent.runtime.make_adapter", return_value=adapter):
+                    result = await Model("test", "anthropic", None, "offline", max_turns=20, max_tokens=limit).run(
+                        workspace=path, run=run, prompt="Review", instructions="Review", registry=registry,
+                        edit=False, review_submitted=lambda: False,
+                        review_evidence=lambda: {"unread_count": 0, "rejected_findings": []})
+                self.assertEqual(len(adapter.requests), calls)
+                self.assertEqual(adapter.requests[1][2], ["submit_review"])
+                self.assertEqual(result["stop_reason"], reason)
+                self.assertEqual(len(reads), 1)
+                self.assertIn("review_required_tool_missing", (run.path / "trace.jsonl").read_text(encoding="utf-8"))
+
+    async def test_diff_pagination_keeps_an_investigation_when_two_requests_fit(self):
+        class MeteredAdapter(ScriptedAdapter):
+            async def generate(self, *args, **kwargs):
+                result = await super().generate(*args, **kwargs)
+                return replace(result, usage=TokenUsage(6_000, 100))
+
+        async def page(args, context):
+            return ToolResult("changed code", evidence={"kind": "diff_page"})
+
+        async def probe(args, context):
+            return ToolResult("same behavior")
+
+        async def submit(args, context):
+            return ToolResult("recorded", terminal=True)
+
+        registry = ToolRegistry((ToolSpec("review_diff", "Read", VerifyFixTestsArgs, page),
+                                 ToolSpec("compare_behavior", "Check", VerifyFixTestsArgs, probe),
+                                 ToolSpec("submit_review", "Submit", VerifyFixTestsArgs, submit)))
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary)
+            for remaining, allow_probe in ((20_000, True), (8_000, False)):
+                replies = [[ToolCall("page", "review_diff", {})]]
+                if allow_probe:
+                    replies.append([ToolCall("check", "compare_behavior", {})])
+                replies.append([ToolCall("report", "submit_review", {})])
+                adapter = MeteredAdapter("anthropic", replies)
+                shared = RequestBudget(max_tokens=6_100 + remaining)
+                model = Model("test", "anthropic", None, "offline", max_turns=20, max_tokens=150_000,
+                              request_budget=shared)
+                run = Run(path, "review")
+                with patch("repo_agent.runtime.make_adapter", return_value=adapter):
+                    result = await model.run(
+                        workspace=path, run=run, prompt="Review", instructions="Review", registry=registry,
+                        edit=False, review_submitted=lambda: False,
+                        review_evidence=lambda: {"unread_count": int(not adapter.requests), "rejected_findings": []})
+                self.assertEqual(result["stop_reason"], "terminal")
+                self.assertEqual(len(adapter.requests), len(replies))
+                self.assertEqual("compare_behavior" in adapter.requests[1][2], allow_probe)
+                self.assertEqual(adapter.requests[-1][2], ["submit_review"])
+                self.assertLessEqual(shared.tokens, shared.max_tokens)
+
+    async def test_review_coverage_checkpoint_is_advisory_and_sent_once(self):
+        async def submit(args, context):
+            nonlocal submitted
+            submitted = True
+            return ToolResult("recorded", terminal=True)
+
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary)
+            (path / "sample.py").write_text("value = 1", encoding="utf-8")
+            for unread in (0, 1):
+                submitted = False
+                registry = file_registry()
+                registry.register(ToolSpec("submit_review", "Submit", VerifyFixTestsArgs, submit))
+                reads = [[ToolCall(str(i), "read_file", {"file_path": "sample.py"})] for i in range(4)]
+                adapter = ScriptedAdapter("anthropic", [*reads, [ToolCall("report", "submit_review", {})]])
+                run = Run(path, "review")
+                with patch("repo_agent.runtime.make_adapter", return_value=adapter):
+                    await Model("test", "anthropic", None, "offline", max_turns=20).run(
+                        workspace=path, run=run, prompt="Review", instructions="Review", registry=registry,
+                        edit=False, review_submitted=lambda: submitted,
+                        review_evidence=lambda: {"unread_count": unread, "rejected_findings": []})
+                self.assertEqual(len(adapter.requests), 5)
+                self.assertIn("read_file", adapter.requests[3][2])
+                self.assertEqual(str(adapter.requests[-1][1]).count("All changed files have been supplied"), 1 - unread)
+
+    async def test_review_source_pages_keep_line_numbers_and_explicit_ranges(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            (root / "long.py").write_text("\n".join(f"value = {i}" for i in range(1, 150)), encoding="utf-8")
+            evidence = []
+            executor = ToolExecutor(WorkspacePermissions(root), agent_id="test", observer=evidence.append)
+            tool = replace(file_registry().get("read_file"), handler=_read_review_source)
+            registry = ToolRegistry((tool,))
+            for name, bounds, last in (("page", {"start_line": 5}, 84),
+                                       ("next", {"start_line": 85}, 149),
+                                       ("explicit", {"start_line": 5, "end_line": 109}, 109)):
+                call = ToolCall(name, "read_file", {"file_path": "long.py", **bounds})
+                result = await executor.execute(call, registry)
+                self.assertTrue(result.ok)
+                self.assertIn(f"{last} | value = {last}", result.text)
+                self.assertEqual(evidence[-1]["call_id"], name)
+                self.assertEqual(evidence[-1]["end_line"], last)
+                if last < 149:
+                    self.assertIn(f"More text starts at line {last + 1}", result.text)
+                    self.assertNotIn(f"{last + 1} | value =", result.text)
+
+    @unittest.skipUnless(importlib.util.find_spec("tomllib"), "Hatch metadata detection requires tomllib.")
+    def test_probe_version_metadata_requires_matching_declarations_and_two_missing_modules(self):
+        config = ('[tool.hatch]\nversion.source = "vcs"\n'
+                  'build.hooks.vcs.version-file = "src/example/_version.py"\n')
+        with TemporaryDirectory() as temporary:
+            base, head = (Path(temporary).resolve() / side for side in ("base", "head"))
+            for root in (base, head):
+                package = root / "src/example"
+                package.mkdir(parents=True)
+                (package / "__init__.py").write_text("from ._version import __version__", encoding="utf-8")
+                (root / "pyproject.toml").write_text(config, encoding="utf-8")
+            for bad in ("not toml", config.replace("vcs", "custom"), config.replace("src/", "../"),
+                        config.replace("_version.py", "__init__.py"), config.replace("example", "other")):
+                (head / "pyproject.toml").write_text(bad, encoding="utf-8")
+                self.assertEqual(_prepare_probe_metadata(base, head), {})
+                self.assertFalse((base / "src/example/_version.py").exists())
+            alternate = ('[tool.hatch.version]\nsource = "vcs"\n'
+                         '[tool.hatch.build.hooks.vcs]\nversion-file = "src/example/_version.py"\n')
+            (head / "pyproject.toml").write_text(alternate, encoding="utf-8")
+            existing = head / "src/example/_version.py"
+            existing.write_text("version = 'tracked'", encoding="utf-8")
+            self.assertEqual(_prepare_probe_metadata(base, head), {})
+            self.assertEqual(existing.read_text(encoding="utf-8"), "version = 'tracked'")
+            self.assertFalse((base / "src/example/_version.py").exists())
+            existing.unlink()
+            info = _prepare_probe_metadata(base, head)
+            self.assertEqual(info["generated_file"], "src/example/_version.py")
+            self.assertEqual(existing.read_bytes(), (base / info["generated_file"]).read_bytes())
+            self.assertIn(info["synthetic_version"], existing.read_text(encoding="utf-8"))
+
+    async def test_behavior_probe_failure_feedback_and_recovery_are_bounded(self):
+        class ProbeRunner:
+            image = "test"
+
+            def __init__(self):
+                self.calls = 0
+
+            async def run_probe(self, workspace, source):
+                self.calls += 1
+                if source == "import broken_build":
+                    return {"outcome": "completed", "exit_code": 1, "shortened": False,
+                            "output": "ModuleNotFoundError: generated metadata"}
+                if source == "print(input())":
+                    return {"outcome": "timeout", "exit_code": None, "shortened": False, "output": "timeout"}
+                return {"outcome": "completed", "exit_code": 0, "shortened": False, "output": "ok"}
+
+        with TemporaryDirectory() as temporary:
+            manifest = build_demo(Path(temporary))
+            case = Manifest.model_validate_json(manifest.read_text(encoding="utf-8")).reviews[0]
+            repo = Repository(manifest.parent / case.repo)
+            runner = ProbeRunner()
+            handler = Review(repo, case.base, case.head, runner)
+            registry = ToolRegistry(handler.tools)
+            executor = ToolExecutor(WorkspacePermissions(repo.path), agent_id="offline", observer=lambda _: None)
+            for i, (source, ok, detail, remaining) in enumerate((
+                ("import broken_build", False, "same import failure", 2),
+                ("print(input())", False, "Probe timed out", 1),
+                ("import broken_build", False, "same import failure", 1),
+                ("print('ok')", True, "B003", 0),
+                ("print('extra')", False, "Comparison budget used", None),
+            )):
+                outcome = await executor.execute(ToolCall(str(i), "compare_behavior", {"source": source}), registry)
+                self.assertEqual(outcome.ok, ok)
+                self.assertIn(detail, outcome.text)
+                if remaining is not None:
+                    self.assertEqual(json.loads(outcome.text)["remaining_comparisons"], remaining)
+            self.assertEqual(runner.calls, 6)
+            collection = {"outcome": "error", "exit_code": 4,
+                          "output": "test collection\nE   ModuleNotFoundError: generated metadata\n"}
+            failures = _comparison_feedback({"base": collection, "head": collection})
+            self.assertIn("Avoid tests with the same import", failures["head"])
+            # An import exception confined to the new revision can be the regression itself.
+            self.assertEqual(_comparison_feedback({
+                "base": {"outcome": "completed", "exit_code": 0, "output": "ok"},
+                "head": {"outcome": "completed", "exit_code": 1, "output": "ImportError: changed API"},
+            }), {})
+
+    @unittest.skipUnless(importlib.util.find_spec("pytest"), "Fix acceptance runs local pytest.")
+    async def test_fix_stops_after_the_batch_only_when_the_exported_patch_is_verified(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = build_demo(root)
+            case = Manifest.model_validate_json(manifest.read_text(encoding="utf-8")).fixes[0]
+            repo = Repository(manifest.parent / case.repo)
+            plan = FixTestPlan(case.fail_to_pass, case.pass_to_pass)
+            runner = PytestRunner(local=True, image=None, timeout=15)
+
+            for edit_after_verification in (False, True):
+                with self.subTest(edit_after_verification=edit_after_verification):
+                    verified_batch = [
+                        ToolCall("repair", "edit_file", {"file_path": "commands.py", "old_string": '{"quit", "/quit"}',
+                                                         "new_string": '{"exit", "quit", "/quit"}'}),
+                        ToolCall("verify", "verify_fix_tests", {}),
+                    ]
+                    replies = [[ToolCall("read", "read_file", {"file_path": "commands.py"})], verified_batch]
+                    if edit_after_verification:
+                        verified_batch.append(ToolCall("reorder", "edit_file", {
+                            "file_path": "commands.py", "old_string": '{"exit", "quit", "/quit"}',
+                            "new_string": '{"quit", "/quit", "exit"}',
+                        }))
+                        replies.append([ToolCall("verify-again", "verify_fix_tests", {})])
+                    adapter = ScriptedAdapter("anthropic", replies)
+                    case_model = Model("test", "anthropic", None, "offline", max_turns=3 if edit_after_verification else 8)
+                    with patch("repo_agent.runtime.make_adapter", return_value=adapter):
+                        directory, report = await fix(repo, case.commit, issue=case.issue, plan=plan,
+                                                      runner=runner, model=case_model, output=root)
+                    self.assertEqual((report["status"], report["patch_source"]), ("complete", "final_candidate"))
+                    self.assertEqual(len(adapter.requests), 3 if edit_after_verification else 2)
+                    trace = [json.loads(line) for line in (directory / "trace.jsonl").read_text(encoding="utf-8").splitlines()]
+                    verified = [row["patch_sha256"] for row in trace if row["event"] == "fix_candidate_verified"]
+                    self.assertEqual(len(set(verified)), 2 if edit_after_verification else 1)
+                    self.assertEqual(verified[-1], report["patch_sha256"])
+                    finished = next(row for row in trace if row["event"] == "model_finished")
+                    self.assertEqual(finished["stop_reason"], "task_complete")
+                    self.assertEqual(finished["tool_calls"], 5 if edit_after_verification else 3)
+                    self.assertTrue(all("clean-verify" in test["log"] for test in report["verification"]))
 
     async def test_fix_restores_a_verified_candidate_after_a_bad_final_edit(self):
         class RegressedModel(ScriptedModel):
@@ -554,7 +850,7 @@ class RepoAgentTests(unittest.IsolatedAsyncioTestCase):
             manifest.write_text(json.dumps(data), encoding="utf-8")
             location, report = await evaluate(
                 manifest, model=RestartableModel(fail_at=2), output=root, runner=None,
-                baseline_skill=DEFAULT_SKILL, evolved_skill=None,
+                baseline_skill=DEFAULT_SKILL, evolved_skill=None, review_groups=("no_skill", "baseline"),
             )
             self.assertTrue((location / "manifest.json").exists())
             self.assertEqual((report["status"], report["reason"], report["runs"], report["planned_runs"]),

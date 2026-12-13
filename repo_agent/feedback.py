@@ -20,6 +20,7 @@ from agents.skills import load_skill_file
 from agents.storage import atomic_write_text
 from agents.tools import MAX_FILE_BYTES
 
+from .benchmark import NON_TRAINING_SPLITS
 from .evaluation import evaluated_review
 from .review import changed_line_ranges, number_diff, read_review
 from .runtime import Model, Run, model_failure, provider_error, write_json
@@ -157,7 +158,7 @@ def _review_context(
     if feedback_type not in FEEDBACK_TYPES:
         raise ValueError("Select a supported feedback type.")
     report = read_review(review_path)
-    if report.get("evaluation_split") in {"validation", "holdout"}:
+    if report.get("evaluation_split") in NON_TRAINING_SPLITS:
         raise ValueError("Independent validation cases are reserved for checking candidates.")
     finding = next((item for item in report["findings"] if item["id"] == finding_id), None)
     if finding_id and finding is None:

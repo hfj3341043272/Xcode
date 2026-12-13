@@ -27,6 +27,7 @@ class ToolCall:
     name: str
     arguments: object
     parse_error: str | None = None
+    invalid_input: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

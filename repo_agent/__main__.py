@@ -94,7 +94,7 @@ def _parser() -> argparse.ArgumentParser:
     fix_parser.add_argument("--commit")
     fix_parser.add_argument("--finding")
     fix_parser.add_argument("--fail-to-pass", action="append", metavar="PYTEST_NODE")
-    fix_parser.add_argument("--pass-to-pass", action="append", metavar="PYTEST_NODE")
+    fix_parser.add_argument("--pass-to-pass", action="append", metavar="PYTEST_TARGET")
     fix_parser.add_argument("--auto-tests", action="store_true", help="Discover and freeze verified acceptance tests in Docker")
     fix_parser.add_argument("--base", help="Known-good revision for automatic test preparation")
     fix_parser.add_argument("--expected-behavior", help="Developer-confirmed contract for an issue without a known good revision")
@@ -147,16 +147,17 @@ def _parser() -> argparse.ArgumentParser:
     _testing(benchmark)
     benchmark.add_argument("--cases", type=Path, required=True)
     benchmark.add_argument("--case", dest="case_ids", action="append", default=[], help="Run only the given case ID (repeatable)")
-    benchmark.add_argument("--review-group", choices=REVIEW_GROUPS, action="append",
-                           help="Run only this Review group (repeatable)")
-    benchmark.add_argument("--validate-only", action="store_true", help="Check review anchors and test cases without a model")
+    benchmark.add_argument("--validate-only", action="store_true", help="Verify Git pins and reproducible tests without a model")
     benchmark.add_argument("--skill", type=Path, default=DEFAULT_SKILL)
-    benchmark.add_argument("--evolved-skill", type=Path)
-    benchmark.add_argument("--verify-findings", action="store_true", help="Use the independent verifier in every Review group")
-    benchmark.add_argument("--repeat", type=_positive, default=1, help="Repeat every selected case and group")
     benchmark.add_argument("--total-tokens", type=_positive, help="Stop new model calls at this metered token total")
     benchmark.add_argument("--total-requests", type=_positive, help="Maximum model requests across all cases and groups")
-    benchmark.add_argument("--auto-tests", action="store_true", help="Derive Fix acceptance tests while keeping hidden grading fixed")
+    experiments = benchmark.add_argument_group("Advanced experiments")
+    experiments.add_argument("--review-group", choices=REVIEW_GROUPS, action="append",
+                             help="Select a Review group (default: one baseline run)")
+    experiments.add_argument("--evolved-skill", type=Path)
+    experiments.add_argument("--verify-findings", action="store_true", help="Use the optional Review verifier")
+    experiments.add_argument("--repeat", type=_positive, default=1, help="Repeat each selected case and group")
+    experiments.add_argument("--auto-tests", action="store_true", help="Prepare acceptance tests in legacy experiments")
 
     resume = commands.add_parser("resume", help="Continue an evaluation with its frozen inputs")
     resume.add_argument("run", type=Path)
@@ -170,6 +171,7 @@ def _parser() -> argparse.ArgumentParser:
     _output(judge)
     judge.add_argument("run", type=Path)
     judge.add_argument("--prepare-only", action="store_true", help="Rebuild Gold scores and collect evidence offline")
+    judge.add_argument("--semantic-gold", action="store_true", help="Compare saved findings to Gold after blind judging, sharing the request budget")
     judge.add_argument("--model", help="Separate judge model")
     judge.add_argument("--api-protocol", choices=("openai", "anthropic"))
     judge.add_argument("--max-requests", type=_positive, default=20)
@@ -253,8 +255,10 @@ def _print_task_result(args: argparse.Namespace, output: Path, report: dict) -> 
         print(f"eval validation: {report['valid']}/{report['total']} valid\n{output}")
     else:
         command = "eval" if args.command == "resume" else args.command
-        if command == "eval":
+        if command == "eval" and report.get("split") != "benchmark":
             print(json.dumps(report["summary"], ensure_ascii=False, indent=2))
+        elif command == "eval":
+            print(output / "summary.md")
         print(f"{command}: {report['status']}\n{output}")
     return 0 if report["status"] == "complete" else 1
 
@@ -338,8 +342,10 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("Choose a judge model with --model, or use --prepare-only.")
                 judge = Model.configured(name=args.model, protocol=args.api_protocol, max_turns=1, timeout=args.timeout,
                                          request_budget=RequestBudget(args.max_tokens, args.max_requests))
-            directory, _ = asyncio.run(judge_directory(args.run, args.output, model=judge, max_requests=args.max_requests))
-            print(directory / "judge.json")
+            directory, report = asyncio.run(judge_directory(args.run, args.output, model=judge, max_requests=args.max_requests,
+                                                             semantic_gold=args.semantic_gold))
+            print(directory / "summary.md")
+            return 1 if report["status"] == "partial" else 0
         else:
             output, report = asyncio.run(_run(args, progress=_eval_progress))
             return _print_task_result(args, output, report)

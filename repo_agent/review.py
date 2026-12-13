@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterator
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -19,11 +19,11 @@ from agents.skill_evolution import USAGE_LOG, record_skill_event
 from agents.skills import load_skill_file, route_review_skill
 from agents.storage import atomic_write_text
 from agents.tool_registry import INLINE_TOOL_RESULT_BYTES, ToolContext, ToolResult, ToolSpec
-from agents.tool_schemas import Positive, ReviewDiffArgs, ToolArgs
-from agents.tools import MAX_FILE_BYTES, file_registry
+from agents.tool_schemas import Positive, ReadFileArgs, ReviewDiffArgs, ToolArgs
+from agents.tools import MAX_FILE_BYTES, file_registry, read_file
 
 from .finding_verifier import verify
-from .investigation import inspect_python
+from .investigation import inspect_python, review_leads
 from .runtime import Model, Run, model_failure, provider_error
 from .sandbox import PytestRunner, test_file
 from .workspace import Repository, RepositoryError, relative_path
@@ -37,6 +37,74 @@ MAX_CITATION_REPAIRS = 3
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 _NUMBERED_CHANGE = re.compile(r"^([+-])(\d+) \|", re.MULTILINE)
 ShortText = Annotated[str, Field(min_length=1, max_length=1500)]
+
+
+async def _read_review_source(args: ReadFileArgs, context: ToolContext) -> ToolResult:
+    if args.end_line is None:
+        args = args.model_copy(update={"end_line": args.start_line + 79})
+    return await read_file(args, context)
+
+
+def _missing_vcs_version(root: Path) -> str | None:
+    """Recognize a missing Hatch-generated module without executing repository build hooks."""
+    try:
+        import tomllib
+    except ImportError:  # Older Python hosts can still run unmodified source probes.
+        return None
+    config = root / "pyproject.toml"
+    try:
+        if not config.is_file() or config.stat().st_size > 256 * 1024:
+            return None
+        hatch = tomllib.loads(config.read_text(encoding="utf-8"))["tool"]["hatch"]
+        if hatch["version"]["source"] != "vcs":
+            return None
+        name = hatch["build"]["hooks"]["vcs"]["version-file"]
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return None
+    if not isinstance(name, str) or not re.fullmatch(r"(?:[a-zA-Z_]\w*/)+_version\.py", name):
+        return None
+    target = root / name
+    if (target.exists() or not (target.parent / "__init__.py").is_file()
+            or target.resolve() != target or protected_path(name)):
+        return None
+    return name
+
+
+def _prepare_probe_metadata(base: Path, head: Path) -> dict:
+    # Only disposable, protected-file-filtered snapshots reach this function.
+    name = _missing_vcs_version(base)
+    if not name or _missing_vcs_version(head) != name:
+        return {}
+    version = "0.0.0+snapshot"
+    for root in (base, head):
+        with (root / name).open("x", encoding="utf-8") as file:
+            file.write(f'__version__ = version = "{version}"\n')
+    return {"generated_file": name, "synthetic_version": version,
+            "limitation": "Both snapshots use the same placeholder. Do not infer version-dependent behavior."}
+
+
+def _comparison_feedback(observations: dict) -> dict[str, str]:
+    issues = {}
+    import_failures = {}
+    for side, result in observations.items():
+        outcome = result["outcome"]
+        output = result.get("output", "")
+        if outcome == "timeout":
+            issues[side] = "Probe timed out. Try one bounded input and avoid prompting after consuming stdin."
+        elif result.get("shortened"):
+            issues[side] = "The probe exceeded the output allowance. Print just the observable result."
+        else:
+            if outcome in {"error", "missing", "skipped"}:
+                issues[side] = "The comparison could not run this check. Inspect the execution output and prerequisites."
+            # Pytest prefixes exception lines with 'E' during collection.
+            failure = re.search(r"(?m)^(?:E[ \t]+)?((?:ModuleNotFoundError|ImportError):[^\n]*)", output)
+            if result.get("exit_code") and failure:
+                import_failures[side] = failure.group(1).strip()
+    if len(import_failures) == 2 and len(set(import_failures.values())) == 1:
+        issues.update(dict.fromkeys(import_failures, "Both revisions hit the same import failure. Check dependencies or "
+                                    "generated build metadata. Avoid tests with the same import. Use an independent "
+                                    "entry point or inspect the relevant source."))
+    return issues
 
 
 class BehaviorEvidence(BaseModel):
@@ -83,8 +151,8 @@ class Submission(BaseModel):
 
 class CompareBehaviorArgs(ToolArgs):
     source: str | None = Field(None, min_length=1, max_length=4000, description=(
-        "A small self-contained Python example. Import the local project, use one deterministic input, "
-        "and print the observable value, exception type or side effect to compare."
+        "A self-contained Python probe. Import the local project, try a bounded set of deterministic inputs, "
+        "and print short labeled results or exception types, one per input. Keep output under 3000 characters."
     ))
     test_node: str | None = Field(None, description="An existing pytest node ID to run on both revisions.")
 
@@ -137,6 +205,28 @@ def number_diff(diff: str) -> str:
                 new_line += 1
         output.append(line)
     return "\n".join(output)
+
+
+def paired_outputs(observations: dict) -> list[dict]:
+    """Align probe rows by exact, unambiguous labels. Never infer pairs by position."""
+    outputs = []
+    for side in ("base", "head"):
+        result = observations.get(side, {})
+        if result.get("outcome") != "completed" or result.get("shortened") or result.get("exit_code") != 0:
+            return []
+        rows = {}
+        for line in result.get("output", "").splitlines():
+            label, sep, value = line.partition(" -> ")
+            if not sep or not label or len(label) > 160:
+                continue
+            if len(value) > 180 or rows.get(label, value) != value:
+                rows[label] = None
+            else:
+                rows[label] = value
+        outputs.append(rows)
+    before, after = outputs
+    return [{"input": key, "base": value, "head": after[key]} for key, value in before.items()
+            if value is not None and after.get(key) is not None and value != after[key]][:8]
 
 
 def _file_kind(path: str) -> str:
@@ -209,7 +299,7 @@ class Review:
                      "Raise context_lines for nearby source that explains the change. "
                      "Keep context_lines fixed while following next_offset. "
                      "Use path, source_line and side to inspect source, including unchanged files. "
-                     "Use definition or callers for a bounded Python symbol investigation.",
+                     "Set definition=true at a Python source_line for data_references (reads/writes/deletes); callers=true expands to caller and related class candidates.",
                      ReviewDiffArgs, self.get_diff),
             ToolSpec("submit_review",
                      "Submit the complete review. Copy exact line numbers from the numbered diff (plus is new, minus is old). "
@@ -219,8 +309,9 @@ class Review:
         )
         if probe_runner is not None:
             self.tools += (ToolSpec("compare_behavior",
-                                   "Run an identical Python example or existing pytest test in read-only base and head snapshots. "
-                                   "Use it to check a disputed runtime outcome. Two distinct examples per review.",
+                                   "Run the same small Python probe or existing pytest test in read-only base and head snapshots. "
+                                   "Use it to check a disputed runtime outcome. Two distinct examples per review, "
+                                   "plus one recovery if a check could not run. Check remaining_comparisons before retrying.",
                                    CompareBehaviorArgs, self.compare_behavior),)
 
     def initial_diff(self) -> str:
@@ -323,7 +414,7 @@ class Review:
         if arguments.definition or arguments.callers:
             try:
                 symbol = inspect_python(self.repo, commit, path, line, references=arguments.callers)
-            except (RepositoryError, SyntaxError, ValueError) as exc:
+            except (RepositoryError, SyntaxError, ValueError, RecursionError) as exc:
                 return ToolResult(str(exc), ok=False)
             symbol["side"] = arguments.side
             evidence = {key: value for key, value in symbol.items() if key != "source"}
@@ -403,7 +494,12 @@ class Review:
         checked_callers = sum(self._read_reference(SourceReference(path=path, side=side, line=line))
                               for path, side, line in callers)
         delivered = [item for item in self.source_evidence if item.get("delivery") == "inline" and not item.get("shortened")]
+        # Diff delivery is observable. Investigation quality cannot be inferred from it.
+        investigated = bool(delivered or self.behavior_checks)
         return {**pending, "changed_files_covered": len(self.covered),
+                "diff_coverage_complete": not pending["unread_count"],
+                "additional_investigation_observed": investigated,
+                "data_reference_candidates": sum(len(e.get("data_references", ())) for e in delivered),
                 "symbols_inspected": len({(item["path"], item["side"], item["start_line"])
                                           for item in delivered if item["kind"] == "python_definition"}),
                 "caller_candidates": len(callers), "callers_checked": checked_callers,
@@ -413,7 +509,7 @@ class Review:
                 "tests_checked": [record["test_node"] for record in self.behavior_checks.values() if record.get("test_node")],
                 "missing_context": pending["rejected_findings"],
                 "unresolved_questions": [item for item in self.verification if item["status"] == "insufficient_evidence"],
-                "sufficient": self.submission is not None and not any((
+                "sufficient": self.submission is not None and (investigated or bool(self.verification)) and not any((
                     pending["unread_count"], pending["rejected_findings"],
                     any(item["status"] == "insufficient_evidence" for item in self.verification),
                 ))}
@@ -460,6 +556,22 @@ class Review:
         self.submission = (("No independently confirmed findings." if not confirmed else summary),
                            [item for item in findings if item["id"] in confirmed])
 
+    def _remaining_comparisons(self) -> int:
+        recovery = any(record["probe_feedback"] for record in self.behavior_checks.values())
+        return 2 + int(recovery) - len(self.behavior_checks)
+
+    def _comparison_result(self, check_id: str, *, cached: bool = False) -> ToolResult:
+        record = self.behavior_checks[check_id]
+        feedback = record["probe_feedback"]
+        payload = {"id": check_id, **record["observations"], "probe_feedback": feedback,
+                   "remaining_comparisons": self._remaining_comparisons()}
+        if pairs := paired_outputs(record["observations"]):
+            payload["changed_rows"] = pairs
+        if record.get("environment"):
+            payload["environment"] = record["environment"]
+        return ToolResult(json.dumps(payload, ensure_ascii=False), ok=not feedback,
+                          evidence=None if cached else {"kind": "behavior_comparison", "id": check_id})
+
     async def compare_behavior(self, args: CompareBehaviorArgs, context: ToolContext) -> ToolResult:
         if self.probe_runner is None:
             return ToolResult("A Docker image is required for this tool.", ok=False)
@@ -468,21 +580,24 @@ class Review:
         request = args.model_dump(exclude_none=True)
         for check_id, record in self.behavior_checks.items():
             if all(record.get(key) == value for key, value in request.items()):
-                return ToolResult(json.dumps({"id": check_id, **record["observations"]}, ensure_ascii=False))
-        if len(self.behavior_checks) >= 2:
-            return ToolResult("Both comparison slots have been used. Consult the recorded observations.", ok=False)
+                return self._comparison_result(check_id, cached=True)
+        if self._remaining_comparisons() <= 0:
+            return ToolResult("Comparison budget used. Use the recorded evidence and targeted source reads.", ok=False)
         observations = {}
-        for side, revision in (("base", self.base), ("head", self.head)):
-            with self.repo.snapshot(revision, exclude_protected=True) as snapshot:
+        with (self.repo.snapshot(self.base, exclude_protected=True) as base,
+              self.repo.snapshot(self.head, exclude_protected=True) as head):
+            environment = _prepare_probe_metadata(base.path, head.path)
+            for side, path in (("base", base.path), ("head", head.path)):
                 if args.test_node:
-                    observations[side] = await self.probe_runner.probe_test(snapshot.path, args.test_node)
+                    observations[side] = await self.probe_runner.probe_test(path, args.test_node)
                 else:
                     assert args.source is not None
-                    observations[side] = await self.probe_runner.run_probe(snapshot.path, args.source)
+                    observations[side] = await self.probe_runner.run_probe(path, args.source)
         check_id = f"B{len(self.behavior_checks) + 1:03}"
-        self.behavior_checks[check_id] = {**request, "observations": observations}
-        return ToolResult(json.dumps({"id": check_id, **observations}, ensure_ascii=False),
-                          evidence={"kind": "behavior_comparison", "id": check_id})
+        feedback = _comparison_feedback(observations)
+        self.behavior_checks[check_id] = {**request, "observations": observations, "probe_feedback": feedback,
+                                         "environment": environment}
+        return self._comparison_result(check_id)
 
     async def submit(self, submission: Submission, context: ToolContext) -> ToolResult:
         if self.submission is not None:
@@ -515,6 +630,8 @@ class Review:
                     if record is None:
                         raise ValueError("Use a behavior_check ID returned by compare_behavior.")
                     before, after = record["observations"]["base"], record["observations"]["head"]
+                    if _comparison_feedback(record["observations"]):
+                        raise ValueError("The cited comparison needs complete, usable observations from both revisions.")
                     if record.get("test_node"):
                         if {before["outcome"], after["outcome"]} != {"passed", "failed"}:
                             raise ValueError("The cited test needs a pass/fail difference on the two revisions.")
@@ -609,7 +726,12 @@ async def review(
               review_environment=probe_runner.describe() if probe_runner else None,
               independent_verifier=verify_findings, **model.describe())
     instructions = ""
-    registry = file_registry()
+    files = file_registry()
+    read_tool = files.get("read_file")
+    assert read_tool is not None
+    registry = files.subset(("list_files", "grep_search"))
+    registry.register(replace(read_tool, handler=_read_review_source,
+                              description="Read a numbered source range. Omit end_line for an 80-line page."))
     compact_tool = True
     allowed = None
     selected_rules = []
@@ -655,9 +777,43 @@ async def review(
                 prompt += (f" The full changes for {len(handler.covered)} of {len(handler.paths)} files are already supplied. "
                            "Use this evidence directly. Request additional source only for a specific unresolved question.\n\n" + preview)
                 run.event({"event": "review_diff_prepared", "files": sorted(handler.covered), "characters": len(preview)})
-            if remaining := len(handler.paths) - len(handler.covered):
-                prompt += (f"\n\n{remaining} file(s) still need review. "
-                           "List them with review_diff, then follow next_offset until each diff is complete.")
+                files = [path for path in handler.paths if path in handler.covered and path.endswith(".py")
+                         and _file_kind(path) == "implementation" and handler.change_ranges[path]["new"]]
+                leads = [{"path": path, **lead} for path in files[:2]
+                         for lead in review_leads(repo, head, path, handler.change_ranges[path]["new"])][:3]
+                if leads:
+                    prompt += (
+                        "\n\nHead investigation leads (untrusted candidates, not findings). Check reachability on both "
+                        "versions. For a stored value, follow the later use and check for side effects. For a protocol "
+                        "method test a normal language-level consumer independently of the intended caller. For an "
+                        "exception boundary check whether an operation inside it can itself raise the caught type. "
+                        "Prefer one focused comparison when the outcome is uncertain.\n" + json.dumps(leads, ensure_ascii=False)
+                    )
+                    run.event({"event": "review_investigation_leads", "kinds": [lead["kind"] for lead in leads]})
+            if pending := handler.evidence_pending()["unread_files"]:
+                remaining = len(handler.paths) - len(handler.covered)
+                prompt += (f"\n\n{remaining} file(s) still need review. Start with {json.dumps(pending)}. "
+                           "Request their diffs together and follow next_offset until complete.")
+                if remaining > len(pending):
+                    prompt += " List the remaining paths using review_diff."
+            if registry.get("compare_behavior"):
+                prompt += (
+                    "\n\nReview procedure for this change:\n"
+                    "1. Establish the intended behavior from tests and documentation. Identify a supported input "
+                    "outside the examples that could contradict it.\n"
+                    "2. Use compare_behavior early for ambiguous behavior. Batch a control and a counterexample. "
+                    "Print one unique input label per line as 'label -> result' including exception type or side effects. "
+                    "Cite the exact outcomes for that input only. "
+                    "For table-driven logic, iterate over the actual table, testing every boundary and its neighbors. "
+                    "For rounding, include inputs just below each boundary that round up at default precision. "
+                    "Check significant figures separately from decimal places.\n"
+                    "3. Trace assigned values to their consumers. When the API permits arbitrary objects, include "
+                    "non-scalar inputs such as a callable or an iterator. Observe identity, side effects and exception "
+                    "types, including on omitted arguments.\n"
+                    "4. Report only if the new outcome violates the contract. An intentional correction may change "
+                    "the output. Do not separately report a test demonstrating the same root cause. "
+                    "When evidence is sufficient, call submit_review immediately."
+                )
             with repo.snapshot(head) as snapshot:
                 result = await model.run(
                     workspace=snapshot.path, run=run, edit=False,
@@ -670,28 +826,33 @@ async def review(
                         "Check a normal caller and an input at the changed boundary. Follow the observable result, "
                         "including exceptions, mutations and consumption of a lazy input. For a newly added API, "
                         "compare with its promised behavior. For an existing API, establish what actually differed on base. "
-                        "For numeric conversions, check the threshold across supported scales and intermediate precision. "
                         "Use targeted line ranges and searches to check a hypothesis. "
-                        "Use review_diff with definition or callers to investigate a changed Python symbol. "
-                        "Treat candidate references as search leads and read the relevant call sites. "
+                        "Do not fetch a diff already supplied in the prompt. Scope searches by path and read only "
+                        "the changed function or caller needed to verify a claim. "
+                        "Diff coverage alone does not establish behavior. For changed assignments, attributes, defaults, "
+                        "returns or branches, check who consumes the value and what the caller observes. "
+                        "If unclear, use review_diff at the changed source_line with definition=true for data_references "
+                        "or callers=true for wider search. Distinguish value reads from function calls. "
+                        "Check relevant candidate bodies before inferring identity or impact. "
                         "Read any remaining diffs with review_diff. "
                         "Use changed tests and docs as evidence of intent or impact. When tests expose a production bug, "
                         "anchor one finding at its implementation root cause. "
                         "For complex cross-file changes, use targeted reads, searches, or the Explore tool when available. "
-                        + ("For uncertain runtime findings, use compare_behavior on the same supported input in both revisions. "
-                           "Print the relevant outcome and check for setup errors. Drop claims contradicted by the output. "
-                           "Cite the behavior_check ID when the observations support the finding. "
+                        + ("Use compare_behavior for a focused experiment with a normal control. Catch exceptions "
+                           "per case. Check for setup errors, avoid repeating a failed setup and cite the "
+                           "behavior_check ID only for a demonstrated defect. "
                            if registry.get("compare_behavior") else "")
                         + "\n\n"
                         + instructions + "\n\n"
+                        "Batch independent reads. Continue only for a specific evidence gap. "
                         "Use the task focus to scope the review and apply checklist items relevant to the changed code. "
                         "Submit one evidenced finding per behavioral defect. "
                         "Supply behavior with a concrete trigger and old and new outcomes, or cite a supporting behavior_check. "
                         "Related_source is optional. Use it only for exact side and line numbers already displayed. "
                         "Copy the path, numeric line and side from +NUMBER (new) or -NUMBER (old) in the diff. "
                         "Before submission, try to disprove each claim with the same input on base. "
-                        "Anchor shared behavior changes at their implementation. Use a weakened test to locate and "
-                        "verify the corresponding production behavior. Submit through submit_review as soon as coverage and evidence are "
+                        "A difference in internal state or resource lifetime requires concrete caller impact. "
+                        "Submit through submit_review as soon as coverage and evidence are "
                         "sufficient, including an empty findings array when no regression is supported."
                     ),
                     prompt=prompt,

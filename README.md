@@ -21,7 +21,7 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 只想熟悉界面时，选 `4` 生成示例。示例生成只使用本地 Git。随后选 `3` 可从生成的清单中选一题调用模型。Linux 上用 `python -m repo_agent` 打开同一界面。用 `.\run.cmd --help` 查看适合脚本调用的子命令。
 
-### 跑一遍 Review 和 Fix
+### 用本地示例跑一遍 Review 和 Fix
 
 ~~~powershell
 docker build -f repo_agent/Dockerfile.pytest -t bear-pytest repo_agent
@@ -30,9 +30,7 @@ $cases = .\run.cmd demo
 .\run.cmd eval --cases $cases --image bear-pytest
 ~~~
 
-`demo` 会创建小型 Git 仓库，包含一条旧命令失效的改动、一个正确保留兼容性的对照及一个修复任务。默认产物位于 `.task_outputs/repo-agent/`。评测目录中的 `evaluation.json` 记录逐题结果和汇总指标。
-
-需要缩小评测范围时，用 `--case` 指定题目 ID，用 `--review-group` 指定 Review 的 Skill 组。两个参数均可重复传入。`--repeat` 重复每组案例。评测报告含逐次结果和计划运行次数。对照不同运行时可使用 `compare-evals`，它会核对冻结输入、模型和预算设置。
+`demo` 会创建小型 Git 仓库，包含一条旧命令失效的改动、一个兼容性对照及一个修复任务。默认产物位于 `.task_outputs/repo-agent/`，打开其中的 `summary.md` 可以找到逐题报告和日志。
 
 ### 审查两个 Git 版本
 
@@ -117,9 +115,21 @@ $candidate = .\run.cmd feedback --review PATH_TO_REVIEW_JSON --type missed_defec
 .\run.cmd rollback-skill --skill .bear/skills/code_review/SKILL.md --to BACKUP_HASH
 ~~~
 
-重构验收时，固定 Click、humanize 的 Git 提交、Skill 快照和可见／留出测试后，实测产出 12/12 份完整 Review，命中 3/6 次标注回归，4/4 项 Fix 通过独立验收。复现命令、历史对照和本轮审查复盘见 [项目评测](项目评测.md)。
-
 从业务入口跟读源码可用 [核心源码阅读指南](wiki/核心源码阅读指南.md)。模块边界与故障处理见 [架构设计](wiki/架构设计.md)。本次文件改动、代码规模与验收记录见 [重构验收](wiki/重构验收.md)。
+
+## 正式评测
+
+正式清单固定 Click、humanize、more-itertools 的 8 项 Review 和 12 项 Fix。默认每题只跑一次。Review 使用同一份冻结 Skill，Verifier 默认为关闭，评分使用 Gold 匹配及独立 Judge。Fix 用 Docker 复测最终补丁的可见 `FAIL_TO_PASS`、`PASS_TO_PASS` 及隐藏测试。获取三份上游仓库和构建镜像的命令见 [项目评测](项目评测.md)。
+
+~~~powershell
+.\run.cmd eval --cases repo_agent/benchmarks/formal.json --image bear-pytest --validate-only
+.\run.cmd eval --cases repo_agent/benchmarks/formal.json --image bear-pytest --case click-stdin-iterator --total-tokens TOKEN_BUDGET
+.\run.cmd eval --cases repo_agent/benchmarks/formal.json --image bear-pytest --total-tokens TOKEN_BUDGET
+.\run.cmd judge EVALUATION_DIRECTORY --model JUDGE_MODEL --max-tokens JUDGE_BUDGET
+.\run.cmd resume EVALUATION_DIRECTORY
+~~~
+
+`--validate-only` 校验 Git 锚点、Review 双版本行为和 Fix 原始／参考版本，适合在配置模型前运行。模型执行时将 `TOKEN_BUDGET`、`JUDGE_BUDGET` 填为已确认的整数预算，`JUDGE_MODEL` 填独立评分所用的模型名。`summary.md` 汇总实际成绩，`evaluation.json` 记录冻结配置和逐题状态，`judge.json` 保留每条 Finding 的裁判结论与理由。评测与独立评分分别输出新目录。
 
 ## 测试
 
@@ -134,20 +144,12 @@ Review 可以独立运行。需要修复时，从报告中选定 Finding，再�
 
 已有正常版本的 Issue 可传入 `--base`。需要明确业务预期时，用 `--expected-behavior` 记录经开发者确认的接口契约。TestPlan 要求一个能复现缺陷的测试和至少一个已在缺陷版本通过的相关测试。冻结后的节点、基线和生成补丁存放在 `test-plan.json` 对应的运行目录。没有足够证据时返回 `needs_confirmation`。
 
-自动准备和人工指定可使用同一份 Fix 清单。自动组从原始仓库和任务描述获取测试，两个组最终都由清单中的独立留出用例验收。
+### 离线评分准备与请求快照
+
+`judge --prepare-only` 读取已有报告并准备证据包，无需配置模型。历史报告也可以使用这一入口重算 Gold 匹配。
 
 ~~~powershell
-.\run.cmd eval --cases repo_agent/benchmarks/first-formal.json --case click-optional-value --image bear-pytest
-.\run.cmd eval --cases repo_agent/benchmarks/first-formal.json --case click-optional-value --image bear-pytest --auto-tests
-~~~
-
-### 独立裁判与请求快照
-
-`judge` 读取已有 Review 报告和固定 Git 证据，保留 Gold Set 命中结果，并为裁判输出单独的 JSON。对未匹配 Gold 的候选，裁判可确认是否属于额外缺陷。裁判评分、覆盖率和 Token 单独记录，后续仍由维护者核对再沉淀 Skill。
-
-~~~powershell
-.\run.cmd judge .task_outputs/repo-agent/full-budget-eval --prepare-only
-.\run.cmd judge EVALUATION_DIRECTORY --model JUDGE_MODEL --api-protocol openai --max-requests 12
+.\run.cmd judge EVALUATION_DIRECTORY --prepare-only
 ~~~
 
 `review`、`fix`、`eval` 加 `--record-snapshots` 可保存每次主模型和辅助请求的逻辑输入与输出。按 `request_id` 连接 `snapshots/` 和 `trace.jsonl`，可以检查模型看到的源码、Skill、工具和预算。快照默认关闭，启用后会脱敏并写入任务目录。
@@ -160,4 +162,4 @@ $env:BEAR_TEST_DOCKER_IMAGE = 'bear-pytest'
 .\.venv\Scripts\python.exe -B -m unittest discover -s tests -q
 ~~~
 
-未设置 `BEAR_TEST_DOCKER_IMAGE` 时跳过 Docker 清理集成测试。协议测试经 SDK 读取本地模拟流，需要 API Key 的实测见评测文档。
+`BEAR_TEST_DOCKER_IMAGE` 用于启用沙箱清理和正式 Fix 隔离验收的 Docker 集成测试。真实模型测量使用正式评测命令。

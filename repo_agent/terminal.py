@@ -121,7 +121,10 @@ def _eval_arguments(console: Console, demo_cases: Path | None) -> list[str]:
     console.print(choices)
     case_id = Prompt.ask("选择案例 ID", choices=list(modes), show_choices=False, console=console)
     arguments = ["eval", f"--cases={cases}", f"--case={case_id}"]
-    if modes[case_id] == "Review":
+    if manifest.benchmark:
+        image = Prompt.ask("评测用 Docker 镜像", default=manifest.docker_image, console=console)
+        arguments.append(f"--image={image}")
+    elif modes[case_id] == "Review":
         group = Prompt.ask("Skill 组", choices=list(REVIEW_GROUPS), default="baseline", console=console)
         arguments.append(f"--review-group={group}")
         if group == "evolved":

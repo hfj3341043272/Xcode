@@ -336,8 +336,10 @@ class AnthropicAdapter:
                 raise ValueError("Tool input must be an object.")
         except (TypeError, ValueError):
             # The SDK permits partial JSON while streaming. Never dispatch that partial state.
+            raw = "".join(fragments) if fragments else json.dumps(block.get("input"), ensure_ascii=False)
             block["input"] = {}
-            return ToolCall(block["id"], block["name"], None, "Tool input must be a complete JSON object.")
+            return ToolCall(block["id"], block["name"], None, "Tool input must be a complete JSON object.",
+                            invalid_input=raw[:4000])
         return ToolCall(block["id"], block["name"], value)
 
     def append_results(self, messages: list[dict], results: list[tuple[ToolCall, str, bool]]) -> None:

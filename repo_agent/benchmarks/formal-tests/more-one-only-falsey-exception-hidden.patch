@@ -1,0 +1,22 @@
+diff --git a/test_bear_more_one_only_falsey_exception_heldout.py b/test_bear_more_one_only_falsey_exception_heldout.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_more_one_only_falsey_exception_heldout.py
+@@ -0,0 +1,17 @@
++import pytest
++from more_itertools import only, one
++
++class UserError(Exception):
++    def __len__(self):
++        return 0
++
++@pytest.mark.parametrize("invoke", [lambda error: one([], too_short=error), lambda error: only([1, 2], too_long=error)])
++def test_defect(invoke):
++    expected = UserError("bad input")
++    with pytest.raises(Exception) as captured:
++        invoke(expected)
++    assert captured.value is expected, "The function must raise the supplied exception"
++
++def test_existing_contract():
++    assert only([], default=8) == 8
++    assert only([9]) == 9

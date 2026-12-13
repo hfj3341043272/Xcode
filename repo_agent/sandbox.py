@@ -15,10 +15,11 @@ from agents.process import bounded_output, stop_subprocess, subprocess_environme
 from .workspace import RepositoryError, relative_path
 
 
-def test_file(node: str) -> str:
+def test_file(node: str, *, allow_module: bool = False) -> str:
     file_name, separator, test_name = node.partition("::")
     path = relative_path(file_name)
-    if not separator or not test_name or not path.endswith(".py") or any(ord(char) < 32 for char in node):
+    if (not (test_name if separator else allow_module) or not path.endswith(".py")
+            or any(ord(char) < 32 for char in node)):
         raise ValueError(f"Expected a pytest node ID such as tests/test_api.py::test_old_api: {node}")
     return path
 
@@ -29,6 +30,8 @@ class TestResult:
     outcome: str
     return_code: int | None
     log: str
+    instances: dict[str, str] | None = None
+    failures: dict[str, str] | None = None
 
 
 class PytestRunner:
@@ -96,15 +99,16 @@ class PytestRunner:
                 "shortened": len(output) > 3000, "output": output[-3000:]}
 
     async def run(self, workspace: Path, node: str, log: Path) -> TestResult:
-        test_file(node)
+        test_file(node, allow_module=True)
         log.parent.mkdir(parents=True, exist_ok=True)
         code = None
         outcome = "error"
+        instances, failures = {}, {}
         with TemporaryDirectory(prefix="bear-pytest-") as temporary:
             evidence = Path(temporary).resolve()
             xml = evidence / "pytest.xml"
             name = None
-            pytest_args = ["-m", "pytest", "-q", "-p", "no:cacheprovider", "--disable-warnings"]
+            pytest_args = ["-m", "pytest", "-q", "-p", "no:cacheprovider", "--disable-warnings", "--color=no"]
             env = subprocess_environment({
                 "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
             })
@@ -122,11 +126,11 @@ class PytestRunner:
                 command = [sys.executable, *pytest_args, f"--junitxml={xml}", "--", node]
             outcome, code, output = await _capture(command, workspace, env, self.timeout, name)
             if code is not None:
-                outcome = _pytest_outcome(xml, code)
+                outcome, instances, failures = _pytest_results(xml, code)
                 if name and outcome == "error":
                     await _remove_container(name)
         log.write_text(output, encoding="utf-8")
-        return TestResult(node, outcome, code, str(log))
+        return TestResult(node, outcome, code, str(log), instances, failures)
 
 
 async def _capture(command: list[str], workspace: Path, env: dict, timeout: int,
@@ -172,17 +176,29 @@ async def _remove_container(name: str) -> None:
         pass
 
 
-def _pytest_outcome(path: Path, exit_code: int) -> str:
+def _pytest_results(path: Path, exit_code: int) -> tuple[str, dict[str, str], dict[str, str]]:
     if exit_code not in {0, 1} or not path.is_file() or path.stat().st_size > 4_000_000:
-        return "error"
+        return "error", {}, {}
     try:
         cases = ElementTree.parse(path).findall(".//testcase")
     except (OSError, ElementTree.ParseError):
-        return "error"
-    if len(cases) != 1 or cases[0].find("error") is not None:
-        return "error"
-    if cases[0].find("skipped") is not None:
-        return "skipped"
-    if exit_code == 1:
-        return "failed" if cases[0].find("failure") is not None else "error"
-    return "passed" if cases[0].find("failure") is None else "error"
+        return "error", {}, {}
+    instances, failures = {}, {}
+    for case in cases:
+        name = f"{case.get('classname', '')}::{case.get('name', '')}"
+        if not case.get("name") or name in instances or case.find("error") is not None:
+            return "error", {}, {}
+        failure = case.find("failure")
+        if failure is not None:
+            message = failure.get("message", "")
+            if message.startswith(("ImportError", "ModuleNotFoundError", "SyntaxError")):
+                return "error", {}, {}
+            instances[name] = "failed"
+            failures[name] = message[:2000]
+        else:
+            instances[name] = "skipped" if case.find("skipped") is not None else "passed"
+    outcomes = set(instances.values())
+    if not outcomes or (exit_code == 1) != ("failed" in outcomes):
+        return "error", {}, {}
+    outcome = "skipped" if "skipped" in outcomes else "failed" if "failed" in outcomes else "passed"
+    return outcome, instances, failures

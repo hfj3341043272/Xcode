@@ -1,4 +1,40 @@
-# Skill 审查评测集
+# BearCode 仓库评测案例
+
+## 正式 Review 与 Fix
+
+[formal.json](formal.json) 固定 Click、humanize 和 more-itertools 的提交。Review 清单在 `basis` 说明选择理由，在 `reproduction` 保存两版执行的同一段探针及预期输出。预标注记录侧别、可匹配行和关键词。对照案例验证所覆盖接口的预期行为。
+
+| Review 案例 | 已验证的行为 |
+| --- | --- |
+| `click-stdin-iterator` | 通过 `CliRunner` 迭代标准输入，Head 在结束时将正常终止转换为 `EOFError`。 [Click #2939](https://github.com/pallets/click/issues/2939) |
+| `humanize-intword-carry` | 逼近 septillion 的数值在 Head 按低一级单位显示为 `1000.0 sextillion`。 [humanize #346](https://github.com/python-humanize/humanize/pull/346) |
+| `extract-monotonic-review` | 新的单调分支吞掉源迭代器抛出的自定义 `ValueError` 子类，报告为索引错误。 [more-itertools #1273](https://github.com/more-itertools/more-itertools/issues/1273) |
+| `click-callable-default-regression` | `Option` 对默认值的对齐影响 `CliRunner` 调度，省略参数时执行了本应作为值保留的构造器。 [Click #3121](https://github.com/pallets/click/issues/3121) |
+| `click-choice-metavar` | 对照。更改帮助格式后，显式选择项仍能正常解析。 [Click #3578](https://github.com/pallets/click/pull/3578) |
+| `humanize-metric-carry` | 对照。参考修复让进位精度符合预期，普通数值输出一致。 [humanize #359](https://github.com/python-humanize/humanize/pull/359) |
+| `more-seekable-fix-control` | 对照。零长度缓存的 `peek()` 保留下一项，正常缓存的行为一致。 [more-itertools #1269](https://github.com/more-itertools/more-itertools/pull/1269) |
+| `more-value-chain-fix-control` | 对照。修复后透传迭代中的 `TypeError`，普通混合输入的展开结果一致。 [more-itertools #1251](https://github.com/more-itertools/more-itertools/pull/1251) |
+
+Fix 复用原先经过验收的四项任务，补充八项上游修复。可见组结合缺陷复现、稳定的上游 pytest 节点和新增业务例子。隐藏组使用不同测试文件和输入组合。humanize 的源码快照通过测试夹具提供构建生成的版本元数据。
+
+| Fix 案例 | 固定的预期行为 |
+| --- | --- |
+| `humanize-intcomma` | 大整数分组保留全部数字。 [humanize #392](https://github.com/python-humanize/humanize/pull/392) |
+| `humanize-fractional` | 分数舍入到整数后输出整数，保留普通分数和带分数的格式。 [humanize #354](https://github.com/python-humanize/humanize/pull/354) |
+| `click-optional-value` | 可选值参数区分省略、无值激活和显式值。 [Click #3084](https://github.com/pallets/click/issues/3084) |
+| `click-boolean-default` | 未传布尔标志时保留默认 `True`，显式启用后使用 `False`。 [Click #3111](https://github.com/pallets/click/issues/3111) |
+| `click-missing-envvar-hint` | 缺少必填选项时，仅在配置了环境变量的情况下显示变量名。 [Click #2972](https://github.com/pallets/click/pull/2972) |
+| `click-callable-flag-value` | `flag_value` 是函数或类时，作为默认值使用时保留对象本身。 [Click #3225](https://github.com/pallets/click/pull/3225) |
+| `humanize-intword-rollover` | 大数的尾数舍入进位到下一单位，保留自定义小数精度的行为。 [humanize #346](https://github.com/python-humanize/humanize/pull/346) |
+| `humanize-metric-significant-digits` | 尾数进位后保持所需有效数字。 [humanize #359](https://github.com/python-humanize/humanize/pull/359) |
+| `more-value-chain-propagates-typeerror` | 区分不可迭代对象及迭代过程中抛出的 `TypeError`。 [more-itertools #1251](https://github.com/more-itertools/more-itertools/pull/1251) |
+| `more-seekable-peek-zero-cache` | `maxlen=0` 时读取预览或检查真假值不会消耗下一项。 [more-itertools #1269](https://github.com/more-itertools/more-itertools/pull/1269) |
+| `more-one-only-falsey-exception` | 空输入或多元素输入时保留使用方提供的自定义异常对象。 [more-itertools #1279](https://github.com/more-itertools/more-itertools/pull/1279) |
+| `more-all-unique-falsey-key` | 使用布尔值为假的可调用 `key`，同时保留不可哈希值处理。 [more-itertools #1311](https://github.com/more-itertools/more-itertools/pull/1311) |
+
+新 Fix 以参考提交的第一父提交为缺陷基线。执行者只获得任务描述、缺陷快照和允许使用的可见测试。冻结补丁、参考版本与隐藏测试由评测宿主单独读取。Docker 校验命令及统计见 [项目评测](../../项目评测.md)。
+
+## Skill 审查评测集
 
 `skill-development.json` 有 3 个标注缺陷和 3 个对照。`skill-validation.json` 有 5 个标注缺陷和 2 个对照。`skill-holdout.json` 有 2 个标注缺陷和 2 个对照。三个集合使用互不重叠的 Git Head，合计 10 个标注缺陷和 7 个对照。
 

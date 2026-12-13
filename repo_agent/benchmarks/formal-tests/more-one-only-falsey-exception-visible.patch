@@ -1,0 +1,25 @@
+diff --git a/test_bear_more_one_only_falsey_exception_visible.py b/test_bear_more_one_only_falsey_exception_visible.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_more_one_only_falsey_exception_visible.py
+@@ -0,0 +1,20 @@
++import pytest
++from more_itertools import one
++
++class UserError(Exception):
++    def __bool__(self):
++        return False
++
++def test_defect():
++    expected = UserError("many items")
++    try:
++        one([1, 2], too_long=expected)
++    except Exception as actual:
++        assert actual is expected, "one must raise the supplied exception"
++    else:
++        pytest.fail("one must raise the supplied exception")
++
++def test_existing_contract():
++    assert one(iter([42])) == 42
++    with pytest.raises(ValueError):
++        one([])

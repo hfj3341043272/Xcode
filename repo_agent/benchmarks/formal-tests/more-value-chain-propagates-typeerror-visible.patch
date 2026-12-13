@@ -1,0 +1,24 @@
+diff --git a/test_bear_more_value_chain_propagates_typeerror_visible.py b/test_bear_more_value_chain_propagates_typeerror_visible.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_more_value_chain_propagates_typeerror_visible.py
+@@ -0,0 +1,19 @@
++import pytest
++from more_itertools import value_chain
++
++def broken():
++    yield "ready"
++    raise TypeError("lost source")
++
++def test_defect():
++    values = value_chain(broken(), 3)
++    assert next(values) == "ready"
++    try:
++        next(values)
++    except TypeError as exc:
++        assert str(exc) == "lost source"
++    else:
++        pytest.fail("Iteration error was swallowed")
++
++def test_existing_contract():
++    assert list(value_chain(1, (2, 3), "text")) == [1, 2, 3, "text"]

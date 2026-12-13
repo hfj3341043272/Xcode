@@ -1,0 +1,21 @@
+diff --git a/test_bear_humanize_intword_rollover_heldout.py b/test_bear_humanize_intword_rollover_heldout.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_humanize_intword_rollover_heldout.py
+@@ -0,0 +1,16 @@
++import sys
++from types import ModuleType
++
++# An uninstalled upstream source snapshot lacks its build-generated version.
++version = ModuleType("humanize._version")
++version.__version__ = "0+benchmark"
++sys.modules.setdefault(version.__name__, version)
++
++from humanize import intword
++
++def test_defect():
++    assert intword(10**24 - 1, "%.0f") == "1 septillion", "Rounded value must carry to the next unit at zero decimals"
++
++def test_existing_contract():
++    assert intword(10**36) == "1000.0 decillion"
++    assert intword(2 * 10**100) == "2.0 googol"

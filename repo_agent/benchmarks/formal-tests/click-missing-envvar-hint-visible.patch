@@ -1,0 +1,21 @@
+diff --git a/test_bear_click_missing_envvar_hint_visible.py b/test_bear_click_missing_envvar_hint_visible.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_click_missing_envvar_hint_visible.py
+@@ -0,0 +1,16 @@
++import click
++from click.testing import CliRunner
++
++def test_defect():
++    command = click.Command("run", params=[click.Option(["--port"], required=True, show_envvar=True)])
++    result = CliRunner().invoke(command)
++    assert result.exit_code == 2
++    assert "Missing option '--port'." in result.output, "The missing option must omit the unconfigured envvar hint."
++
++def test_existing_contract():
++    command = click.Command("run", params=[
++        click.Option(["--port"], required=True, show_envvar=True, envvar="BEAR_TEST_PORT"),
++    ])
++    result = CliRunner().invoke(command, env={"BEAR_TEST_PORT": None})
++    assert result.exit_code == 2
++    assert "env var: 'BEAR_TEST_PORT'" in result.output

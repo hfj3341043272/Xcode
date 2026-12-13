@@ -1,0 +1,27 @@
+diff --git a/test_bear_click_missing_envvar_hint_heldout.py b/test_bear_click_missing_envvar_hint_heldout.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_click_missing_envvar_hint_heldout.py
+@@ -0,0 +1,22 @@
++import click
++from click.testing import CliRunner
++
++def test_defect():
++    @click.command()
++    @click.option("-o", "--output", required=True, show_envvar=True)
++    def cli(output):
++        click.echo(output)
++
++    result = CliRunner().invoke(cli)
++    assert result.exit_code == 2
++    assert "(env var:" not in result.output, "The missing option must omit the unconfigured envvar hint."
++
++def test_existing_contract():
++    @click.command()
++    @click.option("--target", required=True, envvar="BEAR_TARGET", show_envvar=False)
++    def cli(target):
++        click.echo(target)
++
++    runner = CliRunner()
++    assert "BEAR_TARGET" not in runner.invoke(cli, env={"BEAR_TARGET": None}).output
++    assert runner.invoke(cli, env={"BEAR_TARGET": "lab"}).output == "lab\n"

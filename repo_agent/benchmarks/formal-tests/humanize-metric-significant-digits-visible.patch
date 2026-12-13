@@ -1,0 +1,35 @@
+diff --git a/test_bear_humanize_metric_significant_digits_visible.py b/test_bear_humanize_metric_significant_digits_visible.py
+new file mode 100644
+--- /dev/null
++++ b/test_bear_humanize_metric_significant_digits_visible.py
+@@ -0,0 +1,18 @@
++import sys
++from types import ModuleType
++
++# An uninstalled upstream source snapshot lacks its build-generated version.
++version = ModuleType("humanize._version")
++version.__version__ = "0+benchmark"
++sys.modules.setdefault(version.__name__, version)
++
++import pytest
++from humanize import metric
++
++@pytest.mark.parametrize(("value", "expected"), [(9999, "10.0 k"), (99999, "100 k")])
++def test_defect(value, expected):
++    assert metric(value) == expected, "Mantissa must respect significant digits on rounding carry"
++
++@pytest.mark.parametrize(("value", "unit", "expected"), [(1234.56, "V", "1.23 kV"), (999.9, "V", "1.00 kV")])
++def test_existing_contract(value, unit, expected):
++    assert metric(value, unit) == expected
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,7 @@
++import sys
++from types import ModuleType
++
++# An uninstalled upstream source snapshot lacks its build-generated version.
++version = ModuleType("humanize._version")
++version.__version__ = "0+benchmark"
++sys.modules.setdefault(version.__name__, version)
