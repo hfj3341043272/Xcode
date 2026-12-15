@@ -60,8 +60,8 @@ class ExploreArgs(ToolArgs):
 
 class ReviewDiffArgs(ToolArgs):
     path: NonEmpty | None = None
-    offset: int = Field(0, ge=0)
-    context_lines: int = Field(3, ge=0, le=40, description="Lines to show around each diff hunk or requested source line.")
+    offset: int = Field(0, ge=0, description="Use only a returned next_offset. Use source_line for file lines.")
+    context_lines: int = Field(3, ge=0, le=40, description="0-40 lines around each diff hunk or requested source line.")
     source_line: Positive | None = Field(None, description="Read source near this line on the selected side.")
     side: Literal["old", "new"] = Field("new", description="Source revision to read when source_line is set.")
     definition: bool = Field(False, description="Read the enclosing Python function or class instead of a line window.")

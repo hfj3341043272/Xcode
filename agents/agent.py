@@ -13,7 +13,7 @@ from uuid import uuid4
 from .config import load_token_rates
 from .context import AUTO_COMPACT_THRESHOLD, ContextManager
 from .model_adapter import ModelAdapter, TextCallback, safe_text
-from .model_response import InvalidToolStream, ModelProtocolError, ModelResponse, TokenUsage, ToolCall
+from .model_response import InvalidToolStream, ModelProtocolError, ModelResponse, TokenUsage, ToolCall, provider_stop
 from .permissions import WorkspacePermissions
 from .subagent import EXPLORE_PROMPT
 from .tool_executor import ToolExecutor
@@ -288,6 +288,8 @@ class Agent:
             ok = bool(result["text"]) and result["stop_reason"] != "interrupted"
             return ToolResult(result["text"] or "(Explore produced no output)", ok=ok)
         except Exception as exc:
+            if provider_stop(exc):
+                raise
             return ToolResult(f"Explore failed: {type(exc).__name__}.", ok=False)
         finally:
             self._observe({"event": "explore_finished", "child_agent_session_id": child.session_id, "ok": ok})
@@ -342,7 +344,9 @@ class Agent:
             if self.budget.shared is not None and self.budget.shared.exceeded():
                 return "budget_exceeded"
             tools = self.registry.schemas()
-            snapshot = self._request_snapshot(self.system, self.context.messages, tools, required_tool=required_tool)
+            settings = getattr(self.adapter, "generation_settings", None)
+            snapshot = self._request_snapshot(self.system, self.context.messages, tools, required_tool=required_tool,
+                                              **(settings(required_tool) if settings else {}))
             try:
                 with self._trace_request("agent_loop", snapshot) as trace:
                     response = await self.adapter.generate(
@@ -412,6 +416,10 @@ class Agent:
                 reason = denied_batch or self.budget.exceeded(include_turns=False, include_tokens=not settling)
                 if reason:
                     result = ToolResult(f"Tool execution skipped: {reason}", ok=False)
+                elif terminal:
+                    result = ToolResult("Tool skipped after a terminal result.", ok=False)
+                elif call.name == settle_tool and len(calls) != 1:
+                    result = ToolResult(f"Request {settle_tool} separately after receiving tool results.", ok=False)
                 elif call.name == "compact_context" and len(calls) != 1:
                     result = ToolResult("Request compact_context separately after receiving this batch's results.", ok=False)
                 else:

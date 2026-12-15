@@ -65,7 +65,7 @@ def _load_text_file(path: Path) -> _TextFile:
     return _TextFile(text, encoding, b"", hashlib.sha256(data).digest())
 
 
-def _read_file(file: _TextFile, start: int = 1, end: int | None = None) -> tuple[str, int, bool]:
+def _read_file(file: _TextFile, start: int = 1, end: int | None = None) -> tuple[str, int, bool, list[int]]:
     lines = _LINE_BREAK.split(file.text)
     if start > len(lines):
         raise ValueError(f"Start line {start} is past the end of the file ({len(lines)} lines).")
@@ -75,12 +75,14 @@ def _read_file(file: _TextFile, start: int = 1, end: int | None = None) -> tuple
     output = []
     size = 0
     last_read = start - 1
+    truncated_lines = []
     shortened = False
     for number in range(start, last + 1):
         line = f"{number:4d} | {lines[number - 1]}"
         if size + len(line) > MAX_READ_CHARS:
             shortened = True
             if not output:
+                truncated_lines.append(number)
                 output.append(line[:MAX_READ_CHARS] + " [line truncated]")
                 last_read = number
                 number += 1
@@ -95,7 +97,7 @@ def _read_file(file: _TextFile, start: int = 1, end: int | None = None) -> tuple
     else:
         if last < len(lines):
             output.append(f"[More text starts at line {last + 1}. Total file lines: {len(lines)}.]")
-    return "\n".join(output), last_read, shortened
+    return "\n".join(output), last_read, shortened, truncated_lines
 
 
 def _replacement_span(text: str, old_string: str) -> tuple[int, int]:
@@ -202,12 +204,14 @@ async def read_file(args: ReadFileArgs, context: ToolContext) -> ToolResult:
     path = context.path
     assert path is not None
     file = _load_text_file(path)
-    text, last, shortened = _read_file(file, args.start_line, args.end_line)
+    text, last, shortened, truncated_lines = _read_file(file, args.start_line, args.end_line)
     context.read_versions[path] = file.version
     evidence = None
     if path.is_relative_to(context.permissions.workspace):
         evidence = {"kind": "source_window", "path": path.relative_to(context.permissions.workspace).as_posix(),
-                    "side": "new", "start_line": args.start_line, "end_line": last, "shortened": shortened}
+                    "side": "new", "start_line": args.start_line, "end_line": last, "shortened": shortened,
+                    # A size cutoff between lines leaves the delivered prefix intact.
+                    "truncated_lines": truncated_lines}
     return ToolResult(text, evidence=evidence)
 
 

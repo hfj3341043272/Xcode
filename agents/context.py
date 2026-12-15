@@ -9,7 +9,7 @@ import json
 from time import monotonic
 from typing import Awaitable, Callable
 
-from .model_response import ToolCall, TokenUsage
+from .model_response import ToolCall, TokenUsage, provider_stop
 from .session_memory import (
     FOLD_COMPONENT_SYSTEMS,
     FOLD_SESSION_MEMORY_SYSTEM,
@@ -121,8 +121,9 @@ class ContextManager:
 
     def _protected(self, batches: list[tuple[list[dict], list[ToolOutput]]]) -> set[str]:
         ids = set(self.unresolved.values())
-        if batches:
-            ids.update(item.id for item in batches[-1][1])
+        for index, (_, items) in enumerate(batches):
+            if index == len(batches) - 1 or any(item.id in ids for item in items):
+                ids.update(item.id for item in items)
         return ids
 
     def compress_results(self) -> None:
@@ -142,13 +143,10 @@ class ContextManager:
             eligible = [item for item in outputs if item.block["content"] not in {SNIP_PLACEHOLDER, IDLE_PLACEHOLDER}
                         and item.name in SNIPPABLE_TOOLS]
             if len(eligible) > KEEP_RECENT_RESULTS:
-                recent_files = set()
                 for index in range(len(eligible) - 1, -1, -1):
                     item = eligible[index]
-                    path = item.arguments.get("file_path") if item.name == "read_file" and isinstance(item.arguments, dict) else None
-                    stale = index < len(eligible) - KEEP_RECENT_RESULTS or path in recent_files
-                    if path:
-                        recent_files.add(path)
+                    # Same path can mean different ranges or different revisions after an edit.
+                    stale = index < len(eligible) - KEEP_RECENT_RESULTS
                     if stale and item.id not in protected:
                         item.block["content"] = SNIP_PLACEHOLDER
         if self.last_request and monotonic() - self.last_request >= MICROCOMPACT_IDLE_S:
@@ -206,11 +204,15 @@ class ContextManager:
                 *(side_query(FOLD_COMPONENT_SYSTEMS[name], prompt, max_tokens=2500) for name in names),
                 return_exceptions=True,
             )
+            for result in results:
+                if isinstance(result, BaseException) and (provider_stop(result) or isinstance(result, asyncio.CancelledError)):
+                    raise result
             if any(isinstance(result, BaseException) for result in results):
                 return fallback_folded_memory(transcript), True
             memory = {name: parse_fold_component(name, raw) for name, raw in zip(names, results)}
             if has_fold_content(memory):
                 return memory, False
-        except Exception:
-            pass
+        except Exception as exc:
+            if provider_stop(exc):
+                raise
         return fallback_folded_memory(transcript), True
