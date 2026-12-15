@@ -76,7 +76,7 @@ def _load_stage(directory: Path, hashes: dict[str, str], signature: str) -> tupl
         if row.get("status") != "complete":
             raise ValueError(f"Review {case.id} in {group} did not complete.")
         artifact = row.get("artifact")
-        report = read_review(review_artifact(directory, artifact))
+        report = read_review(review_artifact(directory, artifact, row.get("review_sha256")))
         expected = {
             "run_id": artifact, "status": "complete", "base": case.base, "head": case.head,
             "repo": str(case.repo), "skill_sha256": hashes[group], "evaluation_split": manifest.split,

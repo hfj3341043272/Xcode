@@ -13,7 +13,8 @@ from agents.tool_registry import ToolContext, ToolResult, ToolSpec
 from agents.tool_schemas import ToolArgs, VerifyFixTestsArgs
 from agents.tools import file_registry
 
-from .review import read_review
+from .observations import selected_observation
+from .review import number_diff, read_review
 from .runtime import Model, Run, model_failure, provider_error
 from .sandbox import PytestRunner, test_file
 from .workspace import Repository, RepositoryError, relative_path
@@ -123,9 +124,15 @@ def fix_from_review(path: Path, finding_id: str) -> tuple[Repository, str, str, 
                 break
         diff = repo.diff(repo.commit(report["merge_base"]), repo.commit(report["head"]), path, old_path=old_path)
         if diff:
-            issue += "\nRelevant repository diff:\n" + diff[:4000]
+            numbered = number_diff(diff)
+            prefix = "-" if finding["side"] == "old" else "+"
+            position = numbered.find(f"{prefix}{finding['line']} |")
+            start = max(0, position - 1800)
+            issue += "\nRelevant repository diff:\n" + numbered[start:start + 4000]
     check = report.get("behavior_checks", {}).get(finding.get("behavior_check"))
     if check:
+        if row := selected_observation(check, finding.get("behavior_input")):
+            issue += "\nSelected observation: " + json.dumps(row, ensure_ascii=False)
         provenance = check.get("test_node") or check.get("source", "")[:1800]
         issue += f"\nReproduction evidence:\n{provenance}"
         for side, result in check["observations"].items():
@@ -148,6 +155,7 @@ async def fix(
               test_patch_sha256=hashlib.sha256(test_patch).hexdigest() if test_patch else None, **model.describe())
     status, reason = "failed", None
     baseline, verification, changed = [], [], []
+    agent_stop_reason = None
     patch_hash = tokens = None
     patch_source = None
     usage = None
@@ -258,6 +266,9 @@ async def fix(
                     reason = "model_timeout"
                 except Exception as exc:
                     reason = model_failure(exc)
+                agent_stop_reason = reason
+                if usage is None:
+                    usage = run.failed_usage
                 try:
                     patch, changed = snapshot.patch(protected)
                 except RepositoryError as exc:
@@ -294,7 +305,7 @@ async def fix(
     report = {
         **run.details, "version": 1, "kind": "repository-fix", "status": status, "reason": reason,
         "baseline": baseline, "verification": verification, "patch_sha256": patch_hash, "patch_source": patch_source,
-        "usage": usage,
+        "usage": usage, "agent_stop_reason": agent_stop_reason,
         "changed_files": changed, "tokens": tokens,
     }
     run.write("fix.json", report)

@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from agents.model_adapter import SideQuery
+from agents.model_response import provider_stop
 
 
 class Verdict(BaseModel):
@@ -48,6 +49,8 @@ async def verify(candidates: list[dict], query: SideQuery) -> list[dict]:
                 raise ValueError("Unexpected or repeated finding in verification output.")
             verdicts[verdict.finding] = verdict.model_dump()
     except Exception as exc:
+        if provider_stop(exc):
+            raise
         error = type(exc).__name__
         verdicts.clear()
     return [

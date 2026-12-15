@@ -238,7 +238,9 @@ class AnthropicAdapter:
         if base_url:
             options["base_url"] = base_url
         self.client = client or anthropic.AsyncAnthropic(**options)
-        self.deepseek = urlparse(base_url or "").hostname == "api.deepseek.com"
+        host = urlparse(base_url or "").hostname
+        self.deepseek = host == "api.deepseek.com"
+        self.minimax_m4 = host in {"api.minimax.cn", "api.minimax.io"} and model.lower() == "minimax-m4"
         self.thinking = thinking
 
     def _output_budget(self) -> int:
@@ -250,6 +252,9 @@ class AnthropicAdapter:
         return 16384
 
     def _thinking_params(self, limit: int, *, auxiliary: bool = False) -> dict:
+        if self.minimax_m4:
+            # M4 always reasons. Keep routine calls bounded and honor explicit deep reasoning.
+            return {"output_config": {"effort": "high" if self.thinking and not auxiliary else "medium"}}
         if self.deepseek:
             return {"thinking": {"type": "enabled" if self.thinking and not auxiliary else "disabled"}}
         model = self.model.lower()
@@ -258,6 +263,11 @@ class AnthropicAdapter:
         if "opus-4-6" in model or "sonnet-4-6" in model:
             return {"thinking": {"type": "adaptive"}}
         return {"thinking": {"type": "enabled", "budget_tokens": limit - 1}}
+
+    def generation_settings(self, required_tool: str | None) -> dict:
+        if self.minimax_m4 and required_tool == "submit_review":
+            return {"output_config": {"effort": "low"}}
+        return self._thinking_params(self._output_budget())
 
     async def generate(self, system: str, messages: list[dict], tools: list[dict], *,
                        on_text: TextCallback, on_retry: RetryCallback,
@@ -274,10 +284,10 @@ class AnthropicAdapter:
                 limit = min(limit, 8192)
             params: dict[str, Any] = {"model": self.model, "system": safe_text(system),
                                      "messages": _safe_json(_anthropic_messages(messages)), "max_tokens": limit}
-            params.update(self._thinking_params(limit))
+            params.update(self.generation_settings(required_tool))
             if tools:
                 params["tools"] = tools
-                if required_tool and params.get("thinking", {}).get("type") not in {"enabled", "adaptive"}:
+                if required_tool and not self.minimax_m4 and params.get("thinking", {}).get("type") not in {"enabled", "adaptive"}:
                     params["tool_choice"] = {"type": "tool", "name": required_tool}
             stopped = False
             arguments: dict[int, list[str]] = {}

@@ -78,6 +78,7 @@ class Run:
         self.path = output.resolve() / self.run_id
         self.path.mkdir(parents=True)
         self.started_at = monotonic()
+        self.failed_usage: dict | None = None
         self.details = {"run_id": self.run_id, "mode": mode, "status": "running", **details}
         self.write("task.json", self.details)
         self.event({"event": "started", "mode": mode})
@@ -265,6 +266,10 @@ class Model:
                 if agent.registry.get("compare_behavior") and "compare_behavior" not in requested_tools:
                     probe_hint = ("If source alone leaves this uncertain, use compare_behavior on the strongest "
                                   "counterexample and a normal control in one batch. ")
+                if pending.get("candidate_checks"):
+                    probe_hint += ("Check the most relevant remaining hypothesis before concluding. "
+                                   "Skip resolved or inapplicable checks. "
+                                   + " ".join(pending["candidate_checks"][:2]) + " ")
                 agent.context.add_prompt(
                     "All changed files have been supplied. Stop broad discovery. Before a clean verdict, check "
                     "one counterexample outside the intended use: changed operation, downstream consumer, "
@@ -345,9 +350,12 @@ class Model:
                     pending = review_evidence() if review_evidence is not None else None
                     limits, headroom = review_headroom()
                     if attempt and submission_only:
+                        # Only one corrected submission remains. The analysis guard reserves two.
+                        retry_seconds = max(4, last_review_request.get("elapsed_seconds", 0) + 2)
                         remaining = headroom["remaining_tokens"]
                         if ((remaining is not None and remaining < headroom["estimated_request_tokens"])
-                                or "time" in limits or agent.budget.shared and agent.budget.shared.exceeded()):
+                                or headroom["remaining_seconds"] < retry_seconds
+                                or agent.budget.shared and agent.budget.shared.exceeded()):
                             run.event({"event": "review_retry_skipped", **headroom})
                             break
                     if attempt:
@@ -399,7 +407,10 @@ class Model:
                             continue
                     result["text"] += "\n" + final["text"]
                     result["stop_reason"] = final["stop_reason"]
-                    if (last or review_submitted() or final["stop_reason"] in {"terminal", "interrupted"}
+                    # A failed submit can still use the reserved retry, subject to all limits.
+                    if last and not review_submitted() and "submit_review" in requested_tools:
+                        submission_only = True
+                    if ((last and not submission_only) or review_submitted() or final["stop_reason"] in {"terminal", "interrupted"}
                             or agent.budget.exceeded(include_turns=False)):
                         break
                 return result
@@ -411,6 +422,14 @@ class Model:
             result["text"] += "\n" + final["text"]
             result["stop_reason"] = final["stop_reason"]
             return result
+
+        def usage() -> dict:
+            budget = agent.budget
+            return {"tool_batches": agent.current_turns, "tool_calls": budget.tool_calls,
+                    "input_tokens": budget.input_tokens + budget.additional_input,
+                    "output_tokens": budget.output_tokens,
+                    "side_input_tokens": budget.side_input + budget.side_additional_input,
+                    "side_output_tokens": budget.side_output}
 
         try:
             deadline = monotonic() + self.timeout
@@ -425,16 +444,13 @@ class Model:
 
                 await review_verifier(query)
         except Exception as exc:
-            run.event({"event": "model_error", "reason": model_failure(exc)})
+            run.failed_usage = usage()
+            observe({"event": "model_error", "reason": model_failure(exc), "known_usage": run.failed_usage})
             raise
         finally:
             await agent.aclose()
         result["tokens"] = {"input": agent.budget.input_tokens, "output": agent.budget.output_tokens}
-        result["usage"] = {"tool_batches": agent.current_turns, "tool_calls": agent.budget.tool_calls,
-                           "input_tokens": agent.budget.input_tokens + agent.budget.additional_input,
-                           "output_tokens": agent.budget.output_tokens,
-                           "side_input_tokens": agent.budget.side_input + agent.budget.side_additional_input,
-                           "side_output_tokens": agent.budget.side_output}
+        result["usage"] = usage()
         atomic_write_text(run.path / "assistant.txt", result["text"])
         run.event({"event": "model_finished", "tokens": result["tokens"], "tool_batches": agent.current_turns,
                    "tool_calls": agent.budget.tool_calls,

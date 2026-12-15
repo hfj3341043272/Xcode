@@ -12,6 +12,7 @@ from time import monotonic
 from typing import Callable
 
 from agents.agent import RequestBudget
+from agents.model_response import PROVIDER_STOP_STATUSES
 from agents.storage import atomic_write_bytes
 
 from .benchmark import (
@@ -260,7 +261,8 @@ async def evaluate(
             raise ValueError("Checkpoint settings, source, or frozen inputs differ. Start a fresh evaluation.")
         retry_statuses = {"provider_error", "test_environment_error", "model_timeout"}
         rows.extend(row for row in previous["cases"] if row["status"] not in retry_statuses
-                    and row.get("reason") != "model_timeout" and not provider_error(row.get("reason")))
+                    and row.get("reason") != "model_timeout" and not provider_error(row.get("reason"))
+                    and (row["status"] == "resolved" or not provider_error(row.get("agent_stop_reason"))))
         if pool:
             pool.tokens = previous["aggregate_usage"]["tokens"]
             pool.requests = previous["aggregate_usage"]["requests"]
@@ -310,8 +312,10 @@ async def evaluate(
         save()
         if progress:
             progress(row)
-        if row.get("reason") in {"model_http_401", "model_http_402", "model_http_403"}:
-            run.finish("partial", reason=row["reason"], runs=len(rows))
+        stops = {f"model_http_{code}" for code in PROVIDER_STOP_STATUSES}
+        failure = next((row.get(key) for key in ("agent_stop_reason", "reason") if row.get(key) in stops), None)
+        if failure:
+            run.finish("partial", reason=failure, runs=len(rows))
             return True
         return False
 
@@ -343,6 +347,7 @@ async def evaluate(
                 "base": base, "head": head, "status": report["status"], "reason": report["reason"],
                 "skill_sha256": report.get("skill_sha256"), "clean": not case.expected,
                 "tokens": report["tokens"], "artifact": artifact.name if artifact else None,
+                "review_sha256": hashlib.sha256((artifact / "review.json").read_bytes()).hexdigest() if artifact else None,
                 "attempt": attempt_no, "files_reviewed": len(report.get("files_reviewed", [])),
                 "changed_files": len(report.get("changes", [])),
                 "usage": report.get("usage"), "elapsed_seconds": report.get("elapsed_seconds"),
@@ -380,7 +385,7 @@ async def evaluate(
                 "id": case.id, "source": case.source, "mode": "fix", "commit": commit,
                 "artifact": artifact.name, "status": "provider_error" if report["status"] == "provider_error" else "unresolved",
                 "reason": report["reason"], "tokens": report["tokens"], "attempt": attempt_no,
-                "patch_sha256": report["patch_sha256"],
+                "patch_sha256": report["patch_sha256"], "agent_stop_reason": report.get("agent_stop_reason"),
                 **(_fix_counts(validated[case.id]) if manifest.benchmark else
                    {"f2p_total": len(grading.fail_to_pass), "p2p_total": len(grading.pass_to_pass),
                     "f2p_passed": 0, "p2p_passed": 0}),
@@ -456,7 +461,7 @@ def _read_checkpoint(directory: Path) -> dict:
     return report
 
 
-def review_artifact(directory: Path, name: object) -> Path:
+def review_artifact(directory: Path, name: object, digest: str | None = None) -> Path:
     directory = directory.resolve()
     if not isinstance(name, str) or not name or Path(name).name != name:
         raise ValueError("The evaluation references an invalid Review artifact.")
@@ -464,6 +469,8 @@ def review_artifact(directory: Path, name: object) -> Path:
     report = child / "review.json"
     if child.resolve().parent != directory or report.resolve() != report:
         raise ValueError("Review evidence must stay inside its evaluation directory.")
+    if digest is not None and hashlib.sha256(report.read_bytes()).hexdigest() != digest:
+        raise ValueError("Review artifact differs from its evaluation digest.")
     return report
 
 
@@ -482,7 +489,7 @@ def evaluated_review(directory: Path, case_id: str, group: str, attempt: int = 1
     if case is None or len(rows) != 1 or rows[0].get("status") != "complete":
         raise ValueError("Choose one completed Review case and Skill group from the evaluation.")
     row = rows[0]
-    path = review_artifact(directory, row.get("artifact"))
+    path = review_artifact(directory, row.get("artifact"), row.get("review_sha256"))
     report = read_review(path)
     expected = {"run_id": row["artifact"], "status": "complete", "base": case.base, "head": case.head,
                 "repo": str(case.repo), "skill_sha256": row.get("skill_sha256"), "evaluation_split": manifest.split}
@@ -494,6 +501,9 @@ def evaluated_review(directory: Path, case_id: str, group: str, attempt: int = 1
 
 def _copy_checkpoint_evidence(source: Path, target: Path, rows: list[dict]) -> None:
     source = source.resolve()
+    for row in rows:
+        if row.get("review_sha256"):
+            review_artifact(source, row.get("artifact"), row["review_sha256"])
     artifacts = {row[key] for row in rows for key in ("artifact", "test_preparation") if row.get(key)}
     for name in artifacts | {"tests"}:
         path = source / name

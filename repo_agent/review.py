@@ -11,7 +11,8 @@ import re
 from time import monotonic
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, BeforeValidator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from agents.permissions import protected_path
 from agents.model_adapter import SideQuery
@@ -24,6 +25,7 @@ from agents.tools import MAX_FILE_BYTES, file_registry, read_file
 
 from .finding_verifier import verify
 from .investigation import inspect_python, review_leads
+from .observations import paired_outputs, selected_observation
 from .runtime import Model, Run, model_failure, provider_error
 from .sandbox import PytestRunner, test_file
 from .workspace import Repository, RepositoryError, relative_path
@@ -104,6 +106,11 @@ def _comparison_feedback(observations: dict) -> dict[str, str]:
         issues.update(dict.fromkeys(import_failures, "Both revisions hit the same import failure. Check dependencies or "
                                     "generated build metadata. Avoid tests with the same import. Use an independent "
                                     "entry point or inspect the relevant source."))
+    if all(observations.get(side, {}).get("outcome") == "completed"
+           and observations[side].get("exit_code") for side in ("base", "head")):
+        for side in ("base", "head"):
+            issues.setdefault(side, "Both probe processes failed. Catch exceptions per input and print "
+                                    "the type and message. Isolate setup failures before comparing behavior.")
     return issues
 
 
@@ -115,9 +122,19 @@ class BehaviorEvidence(BaseModel):
     new_behavior: ShortText
 
 
+def _parse_line(value: object) -> object:
+    # Some providers serialize integer tool arguments as decimal strings.
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,8}", value):
+        return int(value)
+    return value
+
+
+ReviewLine = Annotated[Positive, BeforeValidator(_parse_line)]
+
+
 class SourceReference(ToolArgs):
     path: ShortText
-    line: Positive
+    line: ReviewLine
     side: Literal["old", "new"] = "new"
 
 
@@ -125,7 +142,7 @@ class Finding(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
 
     path: ShortText
-    line: int = Field(strict=True, gt=0)
+    line: ReviewLine
     side: Literal["old", "new"] = "new"
     severity: Literal["high", "medium", "low"]
     title: ShortText
@@ -135,6 +152,10 @@ class Finding(BaseModel):
     behavior: BehaviorEvidence | None = Field(None, description="The same input or caller and its old and new outcomes.")
     behavior_check: str | None = Field(None, pattern=r"^B[0-9]{3}$",
                                       description="ID returned by compare_behavior if that check supports this finding.")
+    behavior_input: str | None = Field(None, min_length=1, max_length=160, description=(
+        "For labeled probes copy the exact changed_rows input. Use behavior.trigger for the actual "
+        "argument, and copy old_behavior and new_behavior verbatim from that row if providing behavior."
+    ))
     related_source: list[SourceReference] = Field(default_factory=list, max_length=5,
                                                   description="Relevant sources read while investigating this finding.")
     suggestion: ShortText | None = None
@@ -149,7 +170,17 @@ class Submission(BaseModel):
     summary: str = Field(min_length=1, description="Summarize the result in one short sentence.")
 
 
+class _UnruledFinding(Finding):
+    # Keep runtime checks even when no Skill rule can be cited.
+    rule_ids: SkipJsonSchema[list[ShortText]] = Field(default_factory=list, max_length=8)
+
+
+class _UnruledSubmission(Submission):
+    findings: list[_UnruledFinding] = Field(max_length=30)
+
+
 class CompareBehaviorArgs(ToolArgs):
+    title: str | None = Field(None, max_length=160, description="Optional short label for this comparison.")
     source: str | None = Field(None, min_length=1, max_length=4000, description=(
         "A self-contained Python probe. Import the local project, try a bounded set of deterministic inputs, "
         "and print short labeled results or exception types, one per input. Keep output under 3000 characters."
@@ -205,28 +236,6 @@ def number_diff(diff: str) -> str:
                 new_line += 1
         output.append(line)
     return "\n".join(output)
-
-
-def paired_outputs(observations: dict) -> list[dict]:
-    """Align probe rows by exact, unambiguous labels. Never infer pairs by position."""
-    outputs = []
-    for side in ("base", "head"):
-        result = observations.get(side, {})
-        if result.get("outcome") != "completed" or result.get("shortened") or result.get("exit_code") != 0:
-            return []
-        rows = {}
-        for line in result.get("output", "").splitlines():
-            label, sep, value = line.partition(" -> ")
-            if not sep or not label or len(label) > 160:
-                continue
-            if len(value) > 180 or rows.get(label, value) != value:
-                rows[label] = None
-            else:
-                rows[label] = value
-        outputs.append(rows)
-    before, after = outputs
-    return [{"input": key, "base": value, "head": after[key]} for key, value in before.items()
-            if value is not None and after.get(key) is not None and value != after[key]][:8]
 
 
 def _file_kind(path: str) -> str:
@@ -288,6 +297,7 @@ class Review:
         self.latest_rejections: list[str] = []
         self.draft_findings: list[dict] = []
         self.incomplete_findings: list[dict] = []
+        self.investigation_checks: list[str] = []
         self.submission: tuple[str, list[dict]] | None = None
         evidence_requirement = (
             " Each finding requires behavior with trigger, old_behavior and new_behavior, or a supporting behavior_check."
@@ -302,8 +312,8 @@ class Review:
                      "Set definition=true at a Python source_line for data_references (reads/writes/deletes); callers=true expands to caller and related class candidates.",
                      ReviewDiffArgs, self.get_diff),
             ToolSpec("submit_review",
-                     "Submit the complete review. Copy exact line numbers from the numbered diff (plus is new, minus is old). "
-                     "Include related_source only for useful, already displayed lines. "
+                     "Submit the complete review in a separate batch after reading tool results. Copy exact line numbers from the numbered diff (plus is new, minus is old). "
+                     "Use JSON integers for line numbers. Cite only fully displayed lines on the indicated side. "
                      "Submit an empty findings array if there is no verified regression." + evidence_requirement,
                      Submission, self.submit),
         )
@@ -388,7 +398,9 @@ class Review:
             return ToolResult("Choose a changed file returned by review_diff.", ok=False)
         key = (path, arguments.context_lines)
         if offset > self.diff_progress.get(key, 0):
-            return ToolResult("Read this diff from offset 0 and keep context_lines fixed when paging.", ok=False)
+            return ToolResult(
+                f"Use offset={self.diff_progress.get(key, 0)} with context_lines={arguments.context_lines}. "
+                "Offset is a diff character cursor. To inspect a file line use source_line with offset=0.", ok=False)
         diff = self._numbered_diff(*key)
 
         def diff_page(end: int) -> dict:
@@ -427,11 +439,22 @@ class Review:
             return ToolResult(f"Line {line} is outside {path} on the {arguments.side} side.", ok=False)
         start = max(1, line - arguments.context_lines)
         end = min(len(lines), line + arguments.context_lines)
-        width = 3000 // max(1, end - start)
+        # Use the spare space from short lines instead of clipping every line to the mean.
+        neighbors = [len(v) for n, v in enumerate(lines[start - 1:end], start) if n != line]
+        width = 3000
+        remaining = 3000
+        for count, length in enumerate(sorted(neighbors)):
+            width = remaining // (len(neighbors) - count)
+            if length > width:
+                break
+            remaining -= length
+        truncated = []
         source = []
         for number, value in enumerate(lines[start - 1:end], start):
             limit = 1000 if number == line else width
             suffix = " [line truncated]" if len(value) > limit else ""
+            if suffix:
+                truncated.append(number)
             source.append(f"{number:4} | {value[:limit]}{suffix}")
         # A source window provides evidence for a finding without counting as full diff coverage.
         page = {
@@ -440,11 +463,15 @@ class Review:
         return ToolResult(json.dumps({
             **page, "source": "\n".join(source),
         }, ensure_ascii=False), evidence={"kind": "source_window", **page,
-                                          "shortened": any(line.endswith(" [line truncated]") for line in source)})
+                                          "shortened": bool(truncated), "truncated_lines": truncated})
 
     def evidence_pending(self) -> dict:
         unread = [path for path in self.paths if path not in self.covered]
-        return {"unread_count": len(unread), "unread_files": unread[:8], "rejected_findings": self.latest_rejections[:5]}
+        pending = {"unread_count": len(unread), "unread_files": unread[:8],
+                   "rejected_findings": self.latest_rejections[:5]}
+        if self.investigation_checks:
+            pending["candidate_checks"] = self.investigation_checks
+        return pending
 
     def observe(self, event: dict) -> None:
         if event.get("event") != "tool_evidence":
@@ -461,7 +488,9 @@ class Review:
         return any(
             event.get("side") == reference.side and event.get("path") == reference.path
             and event.get("start_line", 0) <= reference.line <= event.get("end_line", -1)
-            and event.get("delivery") == "inline" and not event.get("shortened")
+            and event.get("delivery") == "inline"
+            and (not event.get("shortened") or
+                 ("truncated_lines" in event and reference.line not in event["truncated_lines"]))
             for event in self.source_evidence
         )
 
@@ -547,9 +576,11 @@ class Review:
                     continue
                 line = reference["line"]
                 related.append({**reference, "source": "\n".join(lines[max(0, line - 3):line + 2])[:400]})
+            check = self.behavior_checks.get(finding.get("behavior_check"))
             candidates.append({"finding": {**finding, "evidence": finding["evidence"][:800]},
                                "diff": excerpt, "related_source": related[:3],
-                               "comparison": self.behavior_checks.get(finding.get("behavior_check"))})
+                               "comparison": check,
+                               "selected_observation": selected_observation(check, finding.get("behavior_input"))})
         self.verification = [*(await verify(candidates, query)), *pending]
         confirmed = {item["finding"] for item in self.verification if item["status"] == "confirmed"}
         self.unconfirmed = [item for item in findings if item["id"] not in confirmed]
@@ -567,6 +598,12 @@ class Review:
                    "remaining_comparisons": self._remaining_comparisons()}
         if pairs := paired_outputs(record["observations"]):
             payload["changed_rows"] = pairs
+            payload["citation"] = (
+                f'For a supported regression use "behavior_check":"{check_id}", '
+                '"behavior_input":"<exact input label>". Omit behavior when citing a row. '
+                'Explain the actual operation and violated contract in evidence. '
+                'Distinguish observations from effects. A base/head difference alone is not a defect.'
+            )
         if record.get("environment"):
             payload["environment"] = record["environment"]
         return ToolResult(json.dumps(payload, ensure_ascii=False), ok=not feedback,
@@ -577,7 +614,8 @@ class Review:
             return ToolResult("A Docker image is required for this tool.", ok=False)
         if args.source is not None and (not args.source.strip() or "\0" in args.source):
             return ToolResult("Provide a non-empty Python example without NUL characters.", ok=False)
-        request = args.model_dump(exclude_none=True)
+        # A display label must never alter runnable content or bypass comparison deduplication.
+        request = args.model_dump(exclude_none=True, exclude={"title"})
         for check_id, record in self.behavior_checks.items():
             if all(record.get(key) == value for key, value in request.items()):
                 return self._comparison_result(check_id, cached=True)
@@ -595,7 +633,8 @@ class Review:
                     observations[side] = await self.probe_runner.run_probe(path, args.source)
         check_id = f"B{len(self.behavior_checks) + 1:03}"
         feedback = _comparison_feedback(observations)
-        self.behavior_checks[check_id] = {**request, "observations": observations, "probe_feedback": feedback,
+        self.behavior_checks[check_id] = {**request, **({"title": args.title} if args.title else {}),
+                                         "observations": observations, "probe_feedback": feedback,
                                          "environment": environment}
         return self._comparison_result(check_id)
 
@@ -610,6 +649,10 @@ class Review:
         seen: set[tuple[str, str, int, str]] = set()
         diffs: dict[str, str] = {}
         for index, finding in enumerate(submission.findings, 1):
+            rule_error = ""
+            if set(finding.rule_ids) - self.loaded_rules:
+                allowed = ", ".join(sorted(self.loaded_rules)[:12])
+                rule_error = "Omit rule_ids unless applicable." + (f" Available IDs: {allowed}" if allowed else "")
             try:
                 path = relative_path(finding.path)
                 canonical = self.old_names.get(path, path)
@@ -623,8 +666,8 @@ class Review:
                 anchored_path = change.old_path if finding.side == "old" else change.new_path
                 if path != anchored_path:
                     raise ValueError(f"Use the {finding.side} path for this change: {anchored_path}.")
-                if set(finding.rule_ids) - self.loaded_rules:
-                    raise ValueError("Cite only rule IDs provided by the task.")
+                if finding.behavior_input and not finding.behavior_check:
+                    raise ValueError("Provide the supporting behavior_check for behavior_input.")
                 if finding.behavior_check is not None:
                     record = self.behavior_checks.get(finding.behavior_check)
                     if record is None:
@@ -632,6 +675,14 @@ class Review:
                     before, after = record["observations"]["base"], record["observations"]["head"]
                     if _comparison_feedback(record["observations"]):
                         raise ValueError("The cited comparison needs complete, usable observations from both revisions.")
+                    if finding.behavior_input:
+                        row = selected_observation(record, finding.behavior_input)
+                        if row is None:
+                            raise ValueError("The cited input is not a changed row. Check the label and both outputs.")
+                        if finding.behavior and (finding.behavior.old_behavior != row["base"]
+                                                 or finding.behavior.new_behavior != row["head"]):
+                            raise ValueError("Quoted behavior conflicts with the selected input. Verify the claim "
+                                             "or withdraw it. Observations: " + json.dumps(row, ensure_ascii=False))
                     if record.get("test_node"):
                         if {before["outcome"], after["outcome"]} != {"passed", "failed"}:
                             raise ValueError("The cited test needs a pass/fail difference on the two revisions.")
@@ -639,6 +690,8 @@ class Review:
                         raise ValueError("The cited comparison needs complete observations from both revisions.")
                     elif before == after:
                         raise ValueError("The cited example produced identical observations. Check the claimed difference.")
+                if rule_error:
+                    raise ValueError(rule_error)
                 if canonical not in diffs:
                     diffs[canonical] = self._diff(canonical, 0)
                 ranges = list(changed_line_ranges(diffs[canonical], finding.side))
@@ -654,6 +707,7 @@ class Review:
                 commit = self.head if finding.side == "new" else self.base
                 line = self.repo.line(commit, path, finding.line)
                 references = []
+                missing = []
                 for reference in finding.related_source:
                     source_path = relative_path(reference.path)
                     if protected_path(source_path):
@@ -662,8 +716,10 @@ class Review:
                     if not self._read_reference(reference):
                         if len(missing_sources) < MAX_CITATION_REPAIRS:
                             missing_sources[(reference.side, reference.path, reference.line)] = reference
-                        raise ValueError(f"Read the cited source at {reference.path}:{reference.line} first.")
+                        missing.append(f"{reference.path}:{reference.line} ({reference.side})")
                     references.append(reference.model_dump())
+                if missing:
+                    raise ValueError("Read the cited source at " + ", ".join(missing) + " first.")
                 candidate = {
                     **finding.model_dump(exclude_none=True), "path": path, "id": f"R{index:03}",
                     "related_source": references,
@@ -675,7 +731,10 @@ class Review:
                 checked.append(candidate)
                 seen.add(key)
             except (ValueError, RepositoryError) as exc:
-                reason = str(exc)[:700]
+                reason = str(exc)
+                if rule_error and reason != rule_error:
+                    reason = rule_error + " " + reason
+                reason = reason[:700]
                 status = "duplicate" if reason.startswith("Duplicate finding") else "rejected"
                 rejected.append({"finding": index, "status": status, "reason": reason})
 
@@ -762,8 +821,12 @@ async def review(
         record_skill_event(run.path, USAGE_LOG, event="invoke", skill=definition.name, sha256=skill_hash,
                            rules=selected_rules)
         run.event({"event": "skill_loaded", "skill": definition.name, "sha256": skill_hash, "rules": selected_rules})
-    registry.extend(tool for tool in handler.tools
-                    if tool.name != "compare_behavior" or allowed is None or tool.name in allowed)
+    for tool in handler.tools:
+        if tool.name == "compare_behavior" and allowed is not None and tool.name not in allowed:
+            continue
+        if tool.name == "submit_review" and not handler.loaded_rules:
+            tool = replace(tool, args_model=_UnruledSubmission)
+        registry.register(tool)
     reason = None
     tokens = None
     usage = None
@@ -782,6 +845,7 @@ async def review(
                 leads = [{"path": path, **lead} for path in files[:2]
                          for lead in review_leads(repo, head, path, handler.change_ranges[path]["new"])][:3]
                 if leads:
+                    handler.investigation_checks = list(dict.fromkeys(lead["check"] for lead in leads))
                     prompt += (
                         "\n\nHead investigation leads (untrusted candidates, not findings). Check reachability on both "
                         "versions. For a stored value, follow the later use and check for side effects. For a protocol "
@@ -799,21 +863,26 @@ async def review(
             if registry.get("compare_behavior"):
                 prompt += (
                     "\n\nReview procedure for this change:\n"
-                    "1. Establish the intended behavior from tests and documentation. Identify a supported input "
-                    "outside the examples that could contradict it.\n"
+                    "1. Prioritize a specific applicable check from the supplied leads before broad searches. "
+                    "Separate intended changes from incidental effects outside the documented examples. "
+                    "For a new API compare the new path with the existing equivalent operation, since rejection "
+                    "of an unknown option on base cannot establish correctness.\n"
                     "2. Use compare_behavior early for ambiguous behavior. Batch a control and a counterexample. "
                     "Print one unique input label per line as 'label -> result' including exception type or side effects. "
-                    "Cite the exact outcomes for that input only. "
-                    "For table-driven logic, iterate over the actual table, testing every boundary and its neighbors. "
-                    "For rounding, include inputs just below each boundary that round up at default precision. "
-                    "Check significant figures separately from decimal places.\n"
-                    "3. Trace assigned values to their consumers. When the API permits arbitrary objects, include "
-                    "non-scalar inputs such as a callable or an iterator. Observe identity, side effects and exception "
-                    "types, including on omitted arguments.\n"
+                    "Keep each probe independent of unbounded reads or interactive waits. For a finding "
+                    "based on changed_rows, cite behavior_check and behavior_input. Omit the optional behavior "
+                    "object when paraphrasing in evidence. Never combine observations from multiple rows. "
+                    "When a comparison fails to run, isolate that hypothesis before changing direction.\n"
+                    "3. Trace the upstream argument through the guard, store and consumer. Verify the input actually "
+                    "reaches the changed branch. Compare the observed head result to the public contract and a "
+                    "simple independent control, since base itself may be buggy.\n"
                     "4. Report only if the new outcome violates the contract. An intentional correction may change "
-                    "the output. Do not separately report a test demonstrating the same root cause. "
+                    "the output. Combine symptoms sharing a root cause. A changed output that matches an "
+                    "independent control is evidence against the claim. "
                     "When evidence is sufficient, call submit_review immediately."
                 )
+            if not handler.loaded_rules:
+                prompt += "\nNo rule IDs are available. Omit rule_ids."
             with repo.snapshot(head) as snapshot:
                 result = await model.run(
                     workspace=snapshot.path, run=run, edit=False,
@@ -840,7 +909,8 @@ async def review(
                         "For complex cross-file changes, use targeted reads, searches, or the Explore tool when available. "
                         + ("Use compare_behavior for a focused experiment with a normal control. Catch exceptions "
                            "per case. Check for setup errors, avoid repeating a failed setup and cite the "
-                           "behavior_check ID only for a demonstrated defect. "
+                           "behavior_check ID only for a demonstrated defect. Match each claimed result to its "
+                           "exact input label on both sides. A difference elsewhere in the probe is insufficient. "
                            if registry.get("compare_behavior") else "")
                         + "\n\n"
                         + instructions + "\n\n"
@@ -876,6 +946,8 @@ async def review(
             run.finish("failed", reason=str(exc))
             raise
         reason = model_failure(exc)
+    if usage is None:
+        usage = run.failed_usage
     unchecked = sorted(set(handler.paths) - handler.covered)
     if handler.submission is None:
         findings = [{**item, "id": f"R{index:03}"} for index, item in enumerate(handler.draft_findings, 1)]
@@ -897,9 +969,15 @@ async def review(
         reason = reason or ("incomplete_submission" if has_drafts else "missing_submission")
     else:
         summary, findings = handler.submission
+        if verify_findings and findings and any(item["status"] == "anchored" for item in handler.verification):
+            # A stopped verifier must never promote location checks to confirmed findings.
+            handler.unconfirmed = findings
+            handler.verification = [{"finding": item["id"], "status": "insufficient_evidence",
+                                     "reason": "Independent verification did not finish."} for item in findings]
+            summary, findings = "Independent verification did not finish.", []
         if any(item["status"] == "insufficient_evidence" for item in handler.verification):
             reason = reason or "incomplete_verification"
-        status = "partial" if unchecked or reason else "complete"
+        status = "provider_error" if provider_error(reason) else "partial" if unchecked or reason else "complete"
     report = {
         **run.details, "version": 1, "kind": "repository-review", "status": status,
         "reason": reason, "summary": summary, "findings": findings, "tokens": tokens,
@@ -946,6 +1024,8 @@ def _markdown(report: dict) -> str:
                           f"- **New behavior**  {behavior['new_behavior']}"])
         if check := finding.get("behavior_check"):
             lines.extend(["", f"Behavior comparison [{check}](review.json)"])
+        if label := finding.get("behavior_input"):
+            lines.append(f"- Compared input {label!r}")
         if references := finding.get("related_source"):
             lines.extend(["", "Related sources", *[f"- `{item['path']}:{item['line']}` ({item['side']})" for item in references]])
         if suggestion := finding.get("suggestion"):

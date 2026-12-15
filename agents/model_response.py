@@ -6,6 +6,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+# Only applied after the adapter's own bounded retries are exhausted.
+PROVIDER_STOP_STATUSES = frozenset({401, 402, 403, 429})
+
+
+def provider_stop(exc: BaseException) -> bool:
+    return getattr(exc, "status_code", None) in PROVIDER_STOP_STATUSES
+
+
 @dataclass(frozen=True)
 class TokenUsage:
     input_tokens: int = 0

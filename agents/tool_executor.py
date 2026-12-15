@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from .model_response import ToolCall
+from .model_response import ToolCall, provider_stop
 from .permissions import WorkspacePermissions
 from .storage import atomic_write_text
 from .tool_registry import INLINE_TOOL_RESULT_BYTES, ToolContext, ToolRegistry, ToolResult
@@ -43,8 +43,12 @@ class ToolExecutor:
         try:
             result = await tool.handler(arguments, ToolContext(self.permissions, self.read_versions, approved))
         except (OSError, RuntimeError, TypeError, ValueError, re.error) as exc:
+            if provider_stop(exc):
+                raise
             result = ToolResult(f"Error executing {tool.name}: {exc}", ok=False)
         except Exception as exc:
+            if provider_stop(exc):
+                raise
             self.observer({"event": "tool_handler_error", "tool": tool.name, "error": type(exc).__name__})
             result = ToolResult(f"The {tool.name} handler failed. Check the task trace.", ok=False)
         text = result.text.encode("utf-8", errors="replace").decode("utf-8")

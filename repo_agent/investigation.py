@@ -116,6 +116,84 @@ def _data_references(repo, commit, path, lines, tree, line, expand):
     return [item for _, item in ranked[:12]], limited or len(ranked) > 12
 
 
+def _scope_path(tree, target):
+    """Return the ancestors of one expression, including its containing statement."""
+    parents = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            if child is target:
+                path = [parent]
+                while path[-1] is not tree:
+                    path.append(parents[path[-1]])
+                return path[::-1]
+            parents[child] = parent
+    return []
+
+
+def _numeric_lead(tree, comparison):
+    lead = {"kind": "numeric_boundary", "line": comparison.lineno,
+            "expression": ast.unparse(comparison)[:160],
+            "check": "Check approximate equality at rounding transitions across the actual threshold range."}
+    names = {node.value.id for node in ast.walk(comparison)
+             if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)}
+    if not names:
+        return lead
+    # Show the source of a table, never import or evaluate repository code here.
+    scopes = [s for s in _scope_path(tree, comparison) if isinstance(s, (ast.Module, *_DEFINITIONS))]
+    for scope in reversed(scopes):
+        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            args = scope.args
+            names.difference_update(a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs))
+        for stmt in reversed(scope.body):
+            if not isinstance(stmt, (ast.Assign, ast.AnnAssign)) or stmt.lineno >= comparison.lineno:
+                continue
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            for target in targets:
+                if not isinstance(target, ast.Name) or target.id not in names:
+                    continue
+                names.discard(target.id)
+                if isinstance(stmt.value, (ast.List, ast.Tuple, ast.ListComp)):
+                    lead["table"] = {"line": stmt.lineno, "source": ast.unparse(stmt)[:240]}
+                    lead["check"] = (
+                        f"Use the actual {target.id[:64]} table in a bounded loop. For integer inputs test "
+                        "each threshold and its immediate neighbors at default precision. Compare the public "
+                        "result on either side of every transition. Print compact mismatches, including input."
+                    )
+                    return lead
+    return lead
+
+
+def _attribute_origin(tree, target):
+    path = _scope_path(tree, target)
+    if not path or not isinstance(path[-1], (ast.Assign, ast.AnnAssign)):
+        return {}
+    stmt = path[-1]
+    origin = {"store": ast.unparse(stmt)[:180]}
+    method = next((s for s in reversed(path) if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
+    if method is None:
+        return origin
+    for parent, child in zip(path, path[1:]):
+        if isinstance(parent, ast.If) and method.lineno < parent.lineno:
+            guard = ast.unparse(parent.test)[:150]
+            origin["guard"] = guard if child in parent.body else f"not ({guard})"
+    args = method.args
+    params = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+    rhs = _name(stmt.value) if stmt.value else ""
+    if isinstance(stmt.value, ast.Attribute):
+        # Restrict alias resolution to preceding, direct assignments in this method.
+        for prev in reversed(method.body):
+            if prev.lineno >= stmt.lineno or not isinstance(prev, (ast.Assign, ast.AnnAssign)):
+                continue
+            targets = prev.targets if isinstance(prev, ast.Assign) else [prev.target]
+            if any(_name(t) == rhs for t in targets):
+                origin["binding"] = ast.unparse(prev)[:140]
+                rhs = _name(prev.value) if prev.value else ""
+                break
+    if rhs in params and rhs not in {"self", "cls"}:
+        origin["candidate_parameter"] = rhs[:64]
+    return origin
+
+
 def review_leads(repo: Repository, commit: str, path: str, ranges: list[list[int]]) -> list[dict]:
     """Bounded, head-only hypotheses for already supplied changes. Never mark them verified."""
     try:
@@ -137,36 +215,63 @@ def review_leads(repo: Repository, commit: str, path: str, ranges: list[list[int
                 bindings[(_name(node.value), node.value.end_lineno)] = (targets[0].id, targets[0].lineno)
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store) and changed(node.end_lineno):
             if isinstance(node.value, ast.Name) and node.value.id in {"self", "cls"}:
-                writes.setdefault(_name(node), node.end_lineno)
+                writes.setdefault((_name(node), node.end_lineno), node)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("__") and (
                 node.name.endswith("__") and node.name != "__init__"
                 and any(start <= node.end_lineno and end >= node.lineno for start, end in ranges)):
-            leads.append({"kind": "protocol", "line": node.lineno, "method": node.name[:80]})
+            leads.append({"kind": "protocol", "line": node.lineno, "method": node.name[:80],
+                          "check": "Exercise a normal implicit consumer on the primary object through its "
+                                   "termination boundary, without the higher-level wrapper."})
+        elif (isinstance(node, ast.Compare) and any(isinstance(op, ast.Eq) for op in node.ops)
+              and any(isinstance(expr, ast.BinOp) for expr in (node.left, *node.comparators))
+              and any(start <= node.end_lineno and end >= node.lineno for start, end in ranges)):
+            if len(leads) < 3:
+                leads.append(_numeric_lead(tree, node))
         elif isinstance(node, ast.Try) and node.handlers and any(
                 start <= node.handlers[-1].lineno and end >= node.lineno for start, end in ranges):
+            call_lines = dict.fromkeys(child.lineno for stmt in node.body
+                                       for child in ast.walk(stmt) if isinstance(child, ast.Call))
             leads.append({"kind": "exception_boundary", "line": node.lineno,
-                          "handler": node.handlers[0].lineno})
+                          "handler": node.handlers[0].lineno,
+                          "caught": [ast.unparse(h.type)[:64] if h.type else "*" for h in node.handlers[:3]],
+                          "operations": [lines[n - 1].strip()[:120] for n in islice(call_lines, 3)],
+                          "check": "Run two controls: invalid library input, then valid input with user code "
+                                   "raising the caught type from inside the protected operation. "
+                                   "Print type, message and cause. Does the user marker survive?"})
 
     # Follow a simple assignment one more step within its method. A later assignment
     # stops the scan. Control flow and runtime receiver identity remain uncertain.
-    local_names = {local for (symbol, _), (local, _) in bindings.items() if symbol in writes}
-    if not local_names:
+    if not writes:
         return leads[:3]
+    # The same spelling can identify unrelated attributes in distinct classes.
+    # Limit investigation by owner and symbol, not by raw assignment count.
+    names = {symbol for symbol, _ in writes}
+    local_names = {local for (symbol, _), (local, _) in bindings.items() if symbol in names}
     accesses = {}
     owners = {}
-    for name, access, n, _, scope in _uses(tree, receivers=True):
+    owners_by_line = {}
+    for name, access, n, scopes, scope in _uses(tree, receivers=True):
+        if access == "write" and (name, n) in writes:
+            owners_by_line[n] = next((s for s in reversed(scopes) if isinstance(s, ast.ClassDef)), None)
         if name in local_names:
             accesses.setdefault((name, scope), []).append((n, access))
             if access == "write":
                 owners[name, n] = scope
-    for symbol, line in islice(writes.items(), 3):
+    targets = {}
+    for (symbol, line), node in writes.items():
+        targets.setdefault((symbol, owners_by_line.get(line)), node)
+    for (symbol, _), target in islice(targets.items(), 3):
+        line = target.end_lineno
         refs, _ = _data_references(repo, commit, path, lines, tree, line, False)
+        direct = None
         for ref in refs:
             if ref["symbol"] != symbol or ref["access"] != "read" or ref["line"] == line:
                 continue
             start = ref["line"]
             binding = bindings.get((symbol, start))
             if binding is None:
+                # A return, call or condition can consume an attribute without a local alias.
+                direct = direct or ref
                 continue
             uses = sorted((n, access) for n, access in accesses.get((binding[0], owners.get(binding)), ())
                           if start < n <= start + 12)
@@ -181,8 +286,27 @@ def review_leads(repo: Repository, commit: str, path: str, ranges: list[list[int
             if consumers:
                 leads.insert(0, {"kind": "attribute_consumer", "line": line, "read": ref, "uses": consumers})
                 break
-        if leads and leads[0]["kind"] == "attribute_consumer":
-            break
+        else:
+            if direct:
+                leads.insert(0, {"kind": "attribute_consumer", "line": line, "read": direct, "uses": []})
+        if not leads or leads[0]["kind"] != "attribute_consumer":
+            continue
+        lead = leads[0]
+        origin = _attribute_origin(tree, target)
+        lead["origin"] = origin
+        parameter = origin.get("candidate_parameter")
+        if parameter and any("callable(" in use["source"] for use in lead["uses"]):
+            lead["check"] = (f"Keep the store condition true. Supply a callable sentinel via the upstream "
+                             f"parameter {parameter}, then exercise the consumer without overriding its value. "
+                             "Record invocation count and exceptions, independently of the documented scalar case.")
+        elif lead["read"]["scope"].endswith((".__next__", ".__iter__", ".__anext__")):
+            lead["check"] = ("Compare the full sequence actually consumed against a plain iteration control. "
+                             "Separate observations from consumption and show any duplicate or omitted item "
+                             "in the consumed sequence before claiming a regression.")
+        else:
+            lead["check"] = ("Keep the store condition true and follow the assigned object into the consumer. "
+                             "Check identity and observable side effects against a normal control.")
+        break
     return leads[:3]
 
 

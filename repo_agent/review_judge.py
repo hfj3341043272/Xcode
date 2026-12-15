@@ -15,9 +15,12 @@ from agents.permissions import protected_path
 from agents.tools import MAX_FILE_BYTES
 
 from .benchmark import Expected, _load_manifest
+from agents.model_response import provider_stop
+
 from .evaluation import _one_to_one, _read_checkpoint, grade_review, review_artifact, summarize
 from .evaluation_report import write_summary
-from .review import number_diff, paired_outputs, read_review
+from .observations import paired_outputs, selected_observation
+from .review import number_diff, read_review
 from .runtime import Model, Run, _redact_snapshot, model_failure
 from .workspace import Repository, RepositoryError, relative_path
 
@@ -55,7 +58,7 @@ def _inputs(directory: Path) -> tuple[list[tuple[dict, Path | None, list[Expecte
         if digest and hashlib.sha256(manifest.read_bytes()).hexdigest() != digest:
             raise ValueError("The frozen evaluation manifest has changed.")
         gold = {case.id: case.expected for case in _load_manifest(manifest).reviews}
-        return [(row, review_artifact(directory, row["artifact"]) if row.get("artifact") else None, gold[row["id"]])
+        return [(row, review_artifact(directory, row["artifact"], row.get("review_sha256")) if row.get("artifact") else None, gold[row["id"]])
                 for row in result["cases"] + result.get("pending_cases", []) if row["mode"] == "review"], result
     history = json.loads((directory / "comparison.json").read_text(encoding="utf-8"))
     plan = json.loads((directory / "plan.json").read_text(encoding="utf-8"))
@@ -76,7 +79,7 @@ def _inputs(directory: Path) -> tuple[list[tuple[dict, Path | None, list[Expecte
 
 def _evidence(report: dict, finding: dict) -> dict:
     evidence = {"finding": {key: finding.get(key) for key in (
-        "id", "path", "side", "line", "title", "evidence", "impact", "behavior", "behavior_check",
+        "id", "path", "side", "line", "title", "evidence", "impact", "behavior", "behavior_check", "behavior_input",
     )}}
     try:
         repo = Repository(Path(report["repo"]))
@@ -112,6 +115,8 @@ def _evidence(report: dict, finding: dict) -> dict:
         evidence["evidence_error"] = type(exc).__name__
     check = report.get("behavior_checks", {}).get(finding.get("behavior_check"))
     if check:
+        if row := selected_observation(check, finding.get("behavior_input")):
+            evidence["selected_observation"] = row
         evidence["behavior_check"] = {**check, "changed_rows": paired_outputs(check.get("observations", {}))}
     return evidence
 
@@ -231,7 +236,7 @@ class _Scorer:
                     raw = await asyncio.wait_for(query(system, payload), model.timeout)
             except Exception as exc:
                 record["error"] = model_failure(exc)
-                if getattr(exc, "status_code", None) in {401, 402, 403, 429}:
+                if provider_stop(exc):
                     self.remaining = 0
             else:
                 record["raw"] = raw
