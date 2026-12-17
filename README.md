@@ -1,8 +1,48 @@
 # BearCode
 
-BearCode 是一个仓库级代码审查与缺陷修复 Harness。给它两个 Git 版本，可以生成带文件、行号和证据的 Review 报告。给它一条缺陷和验收测试，可以导出经过独立复测的 Git 补丁。
+BearCode 是一个仓库级代码审查（Review）与缺陷修复（Fix）Agent Harness：给定两个 Git 版本，生成带文件、行号和双版本行为探针实证的 Review 报告；给定缺陷与验收测试，在隔离 Docker 沙箱中导出经过独立复测（F2P / P2P / 隐藏测试）的 Git 补丁。
 
-本项目基于 [claude-code-from-scratch](https://github.com/Windy3f3f3f3f/claude-code-from-scratch) 的 MIT 许可代码改造，复用了原项目的 Agent Loop、工具和提示词等设计。原始版权与许可条款见 [LICENSE](LICENSE)。
+本项目基于 [claude-code-from-scratch](https://github.com/Windy3f3f3f3f/claude-code-from-scratch) 的 MIT 许可运行时改造，复用了基础 Agent Loop、工具执行与提示词框架，在此之上构建了 **仓库级 Review/Fix 工作流、双版本 Docker 行为探针、预算与收尾控制、全链路 Trace/Snapshot 追踪及离线/在线评测体系**。原始版权与许可条款见 [LICENSE](LICENSE)。
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    CLI["CLI / Eval Runner<br/>repo_agent"] --> RT["Task Runtime & Budget<br/>runtime.py / agent.py"]
+    RT --> LLM["Model Adapter<br/>Anthropic / OpenAI"]
+    RT --> TOOLS["Read / Diff / AST Investigation<br/>review.py / investigation.py"]
+    RT --> SANDBOX["Docker Isolated Sandbox<br/>compare_behavior / pytest"]
+    TOOLS --> VERIFY["Submission & Evidence Gate<br/>citations / changed_rows"]
+    SANDBOX --> VERIFY
+    VERIFY --> OUT["Artifacts & Trace<br/>review.json / patch.diff / trace.jsonl"]
+```
+
+## 实测结果（Review 未见集 + Fix 正式基准）
+
+### 1. Fix 正式基准（`formal.json`，12 题：Click / humanize / more-itertools）
+
+在干净 Docker 快照中独立验收可见 `FAIL_TO_PASS`、`PASS_TO_PASS` 及**独立隐藏测试**（DeepSeek Flash `--thinking`）：
+
+| 迭代阶段 | 关键改动 | 修复率 | `FAIL_TO_PASS` | `PASS_TO_PASS` | 独立隐藏测试 | 耗时 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 初始版本 | 无 `read_file` 默认分页，单题 250k 预算 | 10 / 12（83.3%） | 11 / 13 | 136 / 152 | 21 / 25 | 753.9s |
+| **最终版本** | **`fix.py` 增加 120 行默认分页保护 + 450k 缓存预算** | **12 / 12（100.0%）** | **13 / 13** | **152 / 152** | **25 / 25** | **690.5s** |
+
+- 修复前未解决的 2 题均为 `src/click/core.py`（3000 行）大文件读取触发缓存 Token 上限；增加默认分页后 12 题全部在干净快照中通过全部 **190 / 190** 测试实例（含 25 个隐藏测试，零过拟合），且总耗时更短。
+
+### 2. Review 未见集（`skill-validation.json` 7 题 + `skill-holdout.json` 4 题，合计 11 题：7 缺陷 + 4 对照）
+
+与开发集 Git Head 完全分离，基线 Skill 冻结，开启 Docker `compare_behavior` 探针，并用**异构模型 `MiniMax-M4`** 做独立 Judge（消除同模型偏差）：
+
+| 评测范围与阶段 | 配置 | 完成率 | 提交失败 | Gold Recall | 异构 Judge Precision | 对照题误报 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 未见 11 题（优化前基线） | DeepSeek Flash（关 thinking）+ 原 Harness | 10 / 11（90.9%） | 4 次 | 3 / 7（42.9%） | — | 0 / 4 |
+| 未见 `validation` 7 题（优化后对照） | DeepSeek Flash（`--thinking`）+ 最终 Harness | **7 / 7（100.0%）** | **0 次** | 3 / 5（60.0%） | **100.0%（9/9）** | **0 / 2** |
+| 未见 `holdout` 4 题（留出终验） | DeepSeek Flash（`--thinking`）+ 最终 Harness | **4 / 4（100.0%）** | **0 次** | **2 / 2（100.0%）** | **100.0%（3/3）** | **0 / 2** |
+| **未见 11 题最终合计** | **DeepSeek Flash（`--thinking`）+ 最终 Harness** | **11 / 11（100.0%）** | **0 次** | **5 / 7（71.4%）** | **100.0%（12/12）** | **0 / 4** |
+
+- **Harness 修复项**：通过逐题 Trace/Snapshot 归因，修复了新增 API 在 base 侧 `ImportError` 导致 `changed_rows` 为空、探针配额过低（2 → 4）、Docker 镜像缺少历史依赖 `six`、`submit_review` 对自然语言 `behavior` 精确等值误杀、同根因重复拆条，以及 DeepSeek `--thinking` 模式下收尾提交流式 JSON 截断问题。
+- **局限说明**：上述结果为单次运行统计，且小样本下每题对百分比影响较大；异构 Judge（`MiniMax-M4`）覆盖率 100%，12 条 Finding 全部判定为 `correct`（含 7 条 Gold 之外经代码/探针证实的额外真缺陷），0 `duplicate`、0 `incorrect`。完整历史实验与复现命令见 [项目评测](docs/experiments/项目评测.md)。
 
 ## 快速开始
 
@@ -119,7 +159,7 @@ $candidate = .\run.cmd feedback --review PATH_TO_REVIEW_JSON --type missed_defec
 
 ## 正式评测
 
-正式清单固定 Click、humanize、more-itertools 的 8 项 Review 和 12 项 Fix。默认每题只跑一次。Review 使用同一份冻结 Skill，Verifier 默认为关闭，评分使用 Gold 匹配及独立 Judge。Fix 用 Docker 复测最终补丁的可见 `FAIL_TO_PASS`、`PASS_TO_PASS` 及隐藏测试。获取三份上游仓库和构建镜像的命令见 [项目评测](项目评测.md)。
+正式清单固定 Click、humanize、more-itertools 的 8 项 Review 和 12 项 Fix。默认每题只跑一次。Review 使用同一份冻结 Skill，Verifier 默认为关闭，评分使用 Gold 匹配及独立 Judge。Fix 用 Docker 复测最终补丁的可见 `FAIL_TO_PASS`、`PASS_TO_PASS` 及隐藏测试。获取三份上游仓库和构建镜像的命令见 [项目评测](docs/experiments/项目评测.md)。
 
 ~~~powershell
 .\run.cmd eval --cases repo_agent/benchmarks/formal.json --image bear-pytest --validate-only
