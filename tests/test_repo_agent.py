@@ -599,10 +599,12 @@ class RepoAgentTests(unittest.IsolatedAsyncioTestCase):
             registry = ToolRegistry(handler.tools)
             executor = ToolExecutor(WorkspacePermissions(repo.path), agent_id="offline", observer=lambda _: None)
             for i, (source, ok, detail, remaining) in enumerate((
-                ("import broken_build", False, "same import failure", 2),
-                ("print(input())", False, "Probe timed out", 1),
-                ("import broken_build", False, "same import failure", 1),
-                ("print('ok')", True, "B003", 0),
+                ("import broken_build", False, "same import failure", 4),
+                ("print(input())", False, "Probe timed out", 3),
+                ("import broken_build", False, "same import failure", 3),
+                ("print('ok1')", True, "B003", 2),
+                ("print('ok2')", True, "B004", 1),
+                ("print('ok3')", True, "B005", 0),
                 ("print('extra')", False, "Comparison budget used", None),
             )):
                 outcome = await executor.execute(ToolCall(str(i), "compare_behavior", {"source": source}), registry)
@@ -610,7 +612,7 @@ class RepoAgentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(detail, outcome.text)
                 if remaining is not None:
                     self.assertEqual(json.loads(outcome.text)["remaining_comparisons"], remaining)
-            self.assertEqual(runner.calls, 6)
+            self.assertEqual(runner.calls, 10)
             collection = {"outcome": "error", "exit_code": 4,
                           "output": "test collection\nE   ModuleNotFoundError: generated metadata\n"}
             failures = _comparison_feedback({"base": collection, "head": collection})

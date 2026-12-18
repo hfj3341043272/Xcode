@@ -229,6 +229,15 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.tool_calls[0].arguments, {"summary": "checked", "findings": []})
         self.assertEqual(result.usage.total_input_tokens, 25)
 
+        thinking_adapter = AnthropicAdapter("mock", "offline", url, thinking=True, client=client)
+        result = await thinking_adapter.generate("Submit", [{"role": "user", "content": "Review source"}], tools,
+                                                 on_text=lambda _: None, on_retry=lambda _: None,
+                                                 required_tool="submit_review")
+        self.assertNotIn("stream", requests[2])
+        self.assertNotIn("tool_choice", requests[2])
+        self.assertEqual(requests[2]["max_tokens"], 16384)
+        self.assertEqual(result.tool_calls[0].arguments, {"summary": "checked", "findings": []})
+
     async def test_retry_limit_backoff_and_no_replay_after_visible_text(self):
         request = AsyncMock(side_effect=[httpx2.ReadError("interrupted")] * 4)
         events = []

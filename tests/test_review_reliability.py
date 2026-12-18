@@ -38,22 +38,35 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValidationError):
                 CompareBehaviorArgs(title="valid", source="print(1)", arbitrary=True)
 
-    async def test_bad_rule_and_quote_reported_in_one_retry(self):
+    async def test_bad_rule_and_unchanged_row_reported_in_one_retry(self):
         with TemporaryDirectory() as tmp:
             _, case, repo = fixture(Path(tmp))
             handler = Review(repo, case["base"], case["head"])
             handler.initial_diff()
             handler.behavior_checks["B001"] = {"observations": {
-                side: dict(outcome="completed", exit_code=0, shortened=False, output=f"a -> {side}")
+                side: dict(outcome="completed", exit_code=0, shortened=False, output="a -> same")
                 for side in ("base", "head")}}
-            finding = {**FINDING, "behavior_check": "B001", "behavior_input": "a",
-                       "rule_ids": ["unknown"], "behavior": {
-                           "trigger": "exit", "old_behavior": "base", "new_behavior": "different"}}
+            finding = {**FINDING, "behavior_check": "B001", "behavior_input": "a", "rule_ids": ["unknown"]}
             result = await handler.submit(Submission(summary="review", findings=[finding]), None)
             self.assertFalse(result.ok)
             self.assertIn("rule_ids", result.text)
-            self.assertIn("Quoted behavior conflicts", result.text)
+            self.assertIn("not a changed row", result.text)
             self.assertIsNone(handler.submission)
+
+    def test_new_api_import_error_on_base_still_exposes_changed_rows(self):
+        from repo_agent.observations import paired_outputs, selected_observation
+
+        obs = {
+            "base": {"outcome": "completed", "exit_code": 1, "shortened": False,
+                     "output": "Traceback (most recent call last):\nImportError: cannot import name 'new_fn'"},
+            "head": {"outcome": "completed", "exit_code": 0, "shortened": False,
+                     "output": "control -> [1, 2]\nbug -> [1, 'bad']\n"},
+        }
+        rows = paired_outputs(obs)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(selected_observation({"observations": obs}, "bug"), {
+            "input": "bug", "base": "ImportError: cannot import name 'new_fn'", "head": "[1, 'bad']",
+        })
 
     def test_upstream_argument_and_guard_follow_annotated_store(self):
         source = """class Pipeline:
@@ -103,7 +116,7 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(_comparison_feedback({"base": failed, "head": failed})), 2)
         self.assertFalse(_comparison_feedback({"base": dict(failed, exit_code=0), "head": failed}))
 
-    async def test_probe_row_must_have_changed_and_match_both_quotes(self):
+    async def test_probe_row_must_have_changed_and_canonicalizes_behavior(self):
         with TemporaryDirectory() as tmp:
             _, case, repo = fixture(Path(tmp))
             handler = Review(repo, case["base"], case["head"])
@@ -112,12 +125,14 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 side: dict(outcome="completed", exit_code=0, shortened=False,
                            output=f"control -> OK\nexample -> {value}")
                 for side, value in [("base", "yes"), ("head", "no")]}}
-            for label, value, ok in [("control", "no", False), ("example", "wrong", False),
-                                     ("example", "no", True)]:
-                finding = {**FINDING, "behavior_check": "B001", "behavior_input": label,
-                           "behavior": {"trigger": "exit", "old_behavior": "yes", "new_behavior": value}}
-                result = await handler.submit(Submission(summary="review", findings=[finding]), None)
-                self.assertEqual(result.ok, ok, result.text)
+            bad = {**FINDING, "behavior_check": "B001", "behavior_input": "control"}
+            self.assertFalse((await handler.submit(Submission(summary="review", findings=[bad]), None)).ok)
+            good = {**FINDING, "behavior_check": "B001", "behavior_input": "example",
+                    "behavior": {"trigger": "exit", "old_behavior": "paraphrased old", "new_behavior": "paraphrased new"}}
+            result = await handler.submit(Submission(summary="review", findings=[good]), None)
+            self.assertTrue(result.ok, result.text)
+            saved = handler.submission[1][0]["behavior"]
+            self.assertEqual((saved["old_behavior"], saved["new_behavior"]), ("yes", "no"))
 
     def test_only_canonical_line_strings_are_normalized(self):
         raw = {"summary": "checked", "findings": [

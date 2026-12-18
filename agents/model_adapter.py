@@ -279,8 +279,8 @@ class AnthropicAdapter:
             limit = self._output_budget()
             # A final structured submission can be read as one object. DeepSeek's
             # streaming tool fragments sometimes fail the SDK's incremental parser.
-            single_response = bool(required_tool and self.deepseek and not self.thinking)
-            if single_response:
+            single_response = bool(required_tool and self.deepseek)
+            if single_response and not self.thinking:
                 limit = min(limit, 8192)
             params: dict[str, Any] = {"model": self.model, "system": safe_text(system),
                                      "messages": _safe_json(_anthropic_messages(messages)), "max_tokens": limit}

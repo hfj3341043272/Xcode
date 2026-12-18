@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 from pathlib import Path
@@ -10,8 +10,8 @@ from pydantic import Field
 from agents.permissions import protected_path
 from agents.storage import atomic_write_bytes
 from agents.tool_registry import ToolContext, ToolResult, ToolSpec
-from agents.tool_schemas import ToolArgs, VerifyFixTestsArgs
-from agents.tools import file_registry
+from agents.tool_schemas import ReadFileArgs, ToolArgs, VerifyFixTestsArgs
+from agents.tools import file_registry, read_file
 
 from .observations import selected_observation
 from .review import number_diff, read_review
@@ -39,6 +39,12 @@ class TestPlan:
             "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "pyproject.toml", "tox.ini", "setup.cfg",
             "pytest.py", "pytest/__init__.py",
         }
+
+
+async def _read_fix_source(args: ReadFileArgs, context: ToolContext) -> ToolResult:
+    if args.end_line is None:
+        args = args.model_copy(update={"end_line": args.start_line + 119})
+    return await read_file(args, context)
 
 
 class RunTestArgs(ToolArgs):
@@ -217,7 +223,14 @@ async def fix(
                     except RepositoryError:
                         return False
 
-                registry = file_registry(edit=True)
+                files = file_registry(edit=True)
+                read_tool = files.get("read_file")
+                assert read_tool is not None
+                registry = files.subset(tuple(name for name in files.names() if name != "read_file"))
+                registry.register(replace(
+                    read_tool, handler=_read_fix_source,
+                    description="Read a numbered source range. Omit end_line for a 120-line page.",
+                ))
                 registry.register(ToolSpec(
                     "verify_fix_tests", "Run the fixed set of acceptance tests on a disposable snapshot of your current changes.",
                     VerifyFixTestsArgs, run_tests,

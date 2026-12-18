@@ -36,6 +36,7 @@ DIFF_CHARS = 10_000
 PREVIEW_CONTEXT_LINES = 12
 SUMMARY_CHARS = 1500
 MAX_CITATION_REPAIRS = 3
+MAX_COMPARISONS = 4
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 _NUMBERED_CHANGE = re.compile(r"^([+-])(\d+) \|", re.MULTILINE)
 ShortText = Annotated[str, Field(min_length=1, max_length=1500)]
@@ -320,7 +321,7 @@ class Review:
         if probe_runner is not None:
             self.tools += (ToolSpec("compare_behavior",
                                    "Run the same small Python probe or existing pytest test in read-only base and head snapshots. "
-                                   "Use it to check a disputed runtime outcome. Two distinct examples per review, "
+                                   f"Use it to check a disputed runtime outcome. Up to {MAX_COMPARISONS} distinct examples per review, "
                                    "plus one recovery if a check could not run. Check remaining_comparisons before retrying.",
                                    CompareBehaviorArgs, self.compare_behavior),)
 
@@ -511,6 +512,19 @@ class Review:
             excerpts.append(excerpt)
             windows.append(result.evidence)
             text = updated
+        if windows:
+            repaired_feedback = {
+                **feedback,
+                "message": (
+                    "Missing cited lines have been attached in source_excerpts and recorded as read. "
+                    "Verify them against your findings, fix any other rejected items, and re-submit directly "
+                    "without re-reading those lines."
+                ),
+                "source_excerpts": excerpts,
+            }
+            candidate = json.dumps(repaired_feedback, ensure_ascii=False)
+            if len(candidate.encode("utf-8", errors="replace")) <= INLINE_TOOL_RESULT_BYTES:
+                text = candidate
         evidence = {"kind": "citation_repair", "source_windows": windows} if windows else None
         return ToolResult(text, ok=False, evidence=evidence)
 
@@ -589,7 +603,7 @@ class Review:
 
     def _remaining_comparisons(self) -> int:
         recovery = any(record["probe_feedback"] for record in self.behavior_checks.values())
-        return 2 + int(recovery) - len(self.behavior_checks)
+        return MAX_COMPARISONS + int(recovery) - len(self.behavior_checks)
 
     def _comparison_result(self, check_id: str, *, cached: bool = False) -> ToolResult:
         record = self.behavior_checks[check_id]
@@ -668,6 +682,7 @@ class Review:
                     raise ValueError(f"Use the {finding.side} path for this change: {anchored_path}.")
                 if finding.behavior_input and not finding.behavior_check:
                     raise ValueError("Provide the supporting behavior_check for behavior_input.")
+                selected_row = None
                 if finding.behavior_check is not None:
                     record = self.behavior_checks.get(finding.behavior_check)
                     if record is None:
@@ -676,13 +691,9 @@ class Review:
                     if _comparison_feedback(record["observations"]):
                         raise ValueError("The cited comparison needs complete, usable observations from both revisions.")
                     if finding.behavior_input:
-                        row = selected_observation(record, finding.behavior_input)
-                        if row is None:
+                        selected_row = selected_observation(record, finding.behavior_input)
+                        if selected_row is None:
                             raise ValueError("The cited input is not a changed row. Check the label and both outputs.")
-                        if finding.behavior and (finding.behavior.old_behavior != row["base"]
-                                                 or finding.behavior.new_behavior != row["head"]):
-                            raise ValueError("Quoted behavior conflicts with the selected input. Verify the claim "
-                                             "or withdraw it. Observations: " + json.dumps(row, ensure_ascii=False))
                     if record.get("test_node"):
                         if {before["outcome"], after["outcome"]} != {"passed", "failed"}:
                             raise ValueError("The cited test needs a pass/fail difference on the two revisions.")
@@ -725,6 +736,13 @@ class Review:
                     "related_source": references,
                     "line_text": line[:500],
                 }
+                if selected_row is not None and "behavior" in candidate:
+                    # Keep the verified probe outputs authoritative rather than rejecting paraphrased summaries.
+                    candidate["behavior"] = {
+                        **candidate["behavior"],
+                        "old_behavior": selected_row["base"],
+                        "new_behavior": selected_row["head"],
+                    }
                 if self.verify_findings and not (finding.behavior or finding.behavior_check):
                     incomplete.append(candidate)
                     raise ValueError("Supply behavior with trigger, old_behavior and new_behavior, or a supporting behavior_check.")
@@ -863,22 +881,26 @@ async def review(
             if registry.get("compare_behavior"):
                 prompt += (
                     "\n\nReview procedure for this change:\n"
-                    "1. Prioritize a specific applicable check from the supplied leads before broad searches. "
-                    "Separate intended changes from incidental effects outside the documented examples. "
-                    "For a new API compare the new path with the existing equivalent operation, since rejection "
-                    "of an unknown option on base cannot establish correctness.\n"
+                    "1. Inspect all changed logic directly—including truthiness/None checks, boundary/capacity/size "
+                    "limits, and error paths—treating any supplied leads only as optional starting hints, not an "
+                    "exhaustive checklist. Separate intended changes from incidental effects outside documented "
+                    "examples. For a new API compare the new path with the existing equivalent operation, since "
+                    "rejection of an unknown option on base cannot establish correctness.\n"
                     "2. Use compare_behavior early for ambiguous behavior. Batch a control and a counterexample. "
                     "Print one unique input label per line as 'label -> result' including exception type or side effects. "
-                    "Keep each probe independent of unbounded reads or interactive waits. For a finding "
-                    "based on changed_rows, cite behavior_check and behavior_input. Omit the optional behavior "
-                    "object when paraphrasing in evidence. Never combine observations from multiple rows. "
+                    "For newly added APIs, guard the import/attribute lookup on base (e.g. getattr or try/except) so "
+                    "both revisions exit 0 and print aligned rows. Keep each probe independent of unbounded reads or "
+                    "interactive waits. For a finding based on changed_rows, cite behavior_check and behavior_input "
+                    "and omit the optional behavior object (only include behavior if copying base/head verbatim). "
+                    "Never combine observations from multiple rows. "
                     "When a comparison fails to run, isolate that hypothesis before changing direction.\n"
                     "3. Trace the upstream argument through the guard, store and consumer. Verify the input actually "
                     "reaches the changed branch. Compare the observed head result to the public contract and a "
                     "simple independent control, since base itself may be buggy.\n"
                     "4. Report only if the new outcome violates the contract. An intentional correction may change "
-                    "the output. Combine symptoms sharing a root cause. A changed output that matches an "
-                    "independent control is evidence against the claim. "
+                    "the output. Merge symptoms sharing the same root cause across multiple methods or call sites "
+                    "into one finding (record secondary locations in related_source instead of opening duplicate findings). "
+                    "A changed output that matches an independent control is evidence against the claim. "
                     "When evidence is sufficient, call submit_review immediately."
                 )
             if not handler.loaded_rules:

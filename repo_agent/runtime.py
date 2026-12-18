@@ -201,7 +201,8 @@ class Model:
         fix_verified: Callable[[], bool] | None = None,
     ) -> dict:
         is_complete = review_submitted or fix_verified
-        reserved_turns = min(self.max_turns - 1, 2 if review_submitted else 3) if is_complete else 0
+        review_reserve = 3 if self.max_turns >= 6 else 2
+        reserved_turns = min(self.max_turns - 1, review_reserve if review_submitted else 3) if is_complete else 0
         last_review_request: dict = {}
         payload_size = 0
         checkpoint_sent = False
@@ -280,7 +281,7 @@ class Model:
             reasons, headroom = review_headroom()
             remaining = headroom["remaining_tokens"]
             if (not reasons and covered and last_review_request and reserved_turns >= 2
-                    and remaining is not None and remaining < 3 * headroom["estimated_request_tokens"]):
+                    and remaining is not None and remaining < 2.2 * headroom["estimated_request_tokens"]):
                 # Reading every diff is not evidence that the changed behavior was checked.
                 # Spend the spare batch on investigation if all we did was page through changes.
                 pages_only = diff_pages > 0 and diff_pages == len(requested_tools)
